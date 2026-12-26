@@ -40,6 +40,104 @@ A thread-safe C++20 in-memory TF-IDF search engine built from scratch using only
 +-------------------------------------------------------------------------+
 ```
 
+### Architecture Flow (Mermaid)
+
+#### 1. Layered System & Query Pipeline
+
+```mermaid
+flowchart TB
+    Client["Client TCP :8080 - PING, INDEX, GET, DELETE, SEARCH, STATS"]
+
+    subgraph NetTier["Network and Worker Tier - include/server.hpp, thread_pool.hpp, protocol.hpp"]
+        Reactor["SearchServer Reactor - poll loop, wake_pipe, per-conn in_flight guard"]
+        Pool["ThreadPool - 8 workers, bounded queue max 1024"]
+        Busy["ERR BUSY - queue-full backpressure"]
+        Proto["protocol.hpp - parse_command and execute_command"]
+    end
+
+    subgraph CacheTier["Query Normalization and Sharded LRU Cache - include/search_engine.hpp, tokenizer.hpp, lru_cache.hpp"]
+        Facade["SearchEngine Facade"]
+        Tok["Tokenizer - lowercase, stop-word filter, canonical_query_key"]
+        Cache["LRUCache - 16 shards, per-shard std::mutex, std::list and map"]
+        Stale["Lazy Stale Eviction - cached version differs from index version"]
+    end
+
+    subgraph IndexTier["Thread-Safe Inverted Index and Ranking - include/inverted_index.hpp"]
+        Index["InvertedIndex - std::shared_mutex and atomic version_"]
+        Postings["Postings Store - term to doc_id, tf pairs and raw text"]
+        Rank["Smooth IDF ln((N+1)/(df+1)) + 1.0 and Min-Heap Top-K"]
+    end
+
+    Client -->|"TCP request line"| Reactor
+    Reactor -->|"try_enqueue line"| Pool
+    Pool -.->|"queue full"| Busy
+    Busy -.->|"immediate reply"| Client
+    Pool --> Proto
+
+    Proto -->|"SEARCH k query"| Facade
+    Proto -->|"INDEX or DELETE"| Facade
+    Proto -.->|"worker send_all and wake_pipe notify"| Client
+
+    Facade -->|"normalize and sort terms"| Tok
+    Tok -->|"canonical key + k with version_"| Cache
+    Cache -->|"HIT - O(1) splice to MRU front"| Proto
+    Cache -.->|"version mismatch"| Stale
+    Stale -->|"erase node, increment stale_evictions"| Index
+    Cache -->|"cache miss"| Index
+
+    Facade -->|"unique_lock mutate and bump version_"| Index
+    Index -->|"shared_lock read"| Postings
+    Postings --> Rank
+    Rank -.->|"cache put if version_ unchanged"| Cache
+
+    classDef client fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#0f172a
+    classDef net fill:#e0e7ff,stroke:#4f46e5,stroke-width:1.5px,color:#0f172a
+    classDef route fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#0f172a
+    classDef store fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#0f172a
+    classDef warn fill:#fee2e2,stroke:#dc2626,stroke-width:1.5px,color:#0f172a
+
+    class Client client
+    class Reactor,Pool,Proto net
+    class Facade,Tok,Cache route
+    class Index,Postings,Rank store
+    class Busy,Stale warn
+```
+
+#### 2. Read/Write Synchronization & Version-Tag Race Guard
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as SearchServer Reactor
+    participant W as ThreadPool Worker
+    participant C as LRUCache Shard
+    participant I as InvertedIndex
+
+    Note over R,W: in_flight flag ensures one active request at a time per connection
+    R->>W: try_enqueue request line
+
+    alt SEARCH k query with valid cache hit
+        W->>I: Load atomic version_ V1
+        W->>C: get canonical key + k expecting V1
+        C-->>W: HIT - O(1) splice to MRU front under shard std::mutex
+    else SEARCH k query on miss or stale entry
+        W->>I: Load atomic version_ V2
+        W->>C: get canonical key + k expecting V2
+        C-->>W: MISS - if cached version differs, erase and increment stale_evictions
+        W->>I: shared_lock search_with_version returning VersionedResults at V2
+        alt Index version_ still equals V2
+            W->>C: put canonical key + k with V2 under shard std::mutex
+        else Concurrent write bumped version_ to V3
+            Note over W,C: Race guard skips cache put so stale results are never cached
+        end
+    else INDEX or DELETE write operation
+        W->>I: unique_lock mutate postings and documents, increment version_ to V3
+    end
+
+    W->>R: send_all reply to client fd and signal wake_pipe
+    R->>R: reclaim_completed clears in_flight and dispatches next buffered line
+```
+
 ## Quick Start
 
 ### Build & Verify (Ubuntu / WSL2)
@@ -48,8 +146,9 @@ make test-debug                    # Debug (-O0 -g) unit tests (4 suites)
 make test-tsan                     # ThreadSanitizer (-fsanitize=thread -g)
 make release                       # Release (-O3 -DNDEBUG) binaries
 
-bash scripts/verify_milestone_3.sh # Full Debug, TSan, Release + 32-thread stress
-python3 scripts/benchmark.py       # LRU Cache OFF vs ON benchmark
+bash scripts/verify_milestone_4.sh # Full Debug, TSan, Release + 32-thread stress + C++ benchmark
+./build/release/benchmark        # In-process C++ Release benchmark (5k docs, 8k queries)
+python3 scripts/benchmark.py     # TCP wire benchmark (LRU Cache OFF vs ON)
 ```
 
 ### Run `search_server` Locally
@@ -75,23 +174,54 @@ python3 scripts/benchmark.py       # LRU Cache OFF vs ON benchmark
 
 ### 1. Unit, Concurrency & ThreadSanitizer Tests (`ctest`)
 All 4 test suites passed with **0 compiler warnings** and **0 data races**:
-- **Debug (`build/debug`)**: `4/4` passed (`0.19s`) — `milestone_1_unit` (`0.04s`), `milestone_2_lru` (`0.01s`), `milestone_2_unit` (`0.04s`), `milestone_3_unit` (`0.04s`).
-- **ThreadSanitizer (`build/tsan`, `-fsanitize=thread -g`)**: `4/4` passed (`0.39s`) — `milestone_1_unit` (`0.11s`), `milestone_2_lru` (`0.05s`), `milestone_2_unit` (`0.10s`), `milestone_3_unit` (`0.08s`).
+- **Debug (`build/debug`)**: `4/4` passed (`0.25s`) — `milestone_1_unit` (`0.06s`), `milestone_2_lru` (`0.03s`), `milestone_2_unit` (`0.06s`), `milestone_3_unit` (`0.05s`).
+- **ThreadSanitizer (`build/tsan`, `-fsanitize=thread -g`)**: `4/4` passed (`0.42s`) — `milestone_1_unit` (`0.11s`), `milestone_2_lru` (`0.06s`), `milestone_2_unit` (`0.11s`), `milestone_3_unit` (`0.09s`).
 - **Release (`build/release`, `-O3`)**: `4/4` passed (`0.12s`) — `milestone_1_unit` (`0.02s`), `milestone_2_lru` (`0.01s`), `milestone_2_unit` (`0.01s`), `milestone_3_unit` (`0.03s`).
 
-### 2. 32-Thread TCP Stress Test (`scripts/verify_milestone_3.sh`)
-Running `tests/stress_test.py --threads 32 --ops 150` against `search_server --threads 8 --queue-size 1024 --cache-capacity 128 --cache-shards 16`:
-- **Debug `search_server`**:
+### 2. 32-Thread Mixed TCP Stress Test (`scripts/verify_milestone_4.sh`)
+Running `tests/stress_test.py` (`32` threads × `200` ops mixing `70% SEARCH`, `20% INDEX`, `10% DELETE` against `search_server --threads 8 --queue-size 1024 --cache-capacity 256 --cache-shards 16`):
+- **Debug `search_server` (`port 18080`)**:
   ```text
-  stress_test PASSED: threads=32 total_ops=28864 elapsed=3.296s throughput=8756.8 ops/s stats={'docs': 10, 'vocab': 4, 'version': 9610, 'cache_size': 128, 'cache_cap': 128, 'hits': 1491, 'misses': 8109, 'evictions': 4673, 'stale': 2968}
+  stress_test PASSED (./build/debug/search_server): threads=32 total_ops=6464 elapsed=0.812s throughput=7965.3 ops/s stats={'docs': 294, 'vocab': 204, 'version': 1692, 'cache_size': 11, 'cache_cap': 256, 'hits': 1228, 'misses': 3252, 'evictions': 0, 'stale': 2105}
   ```
-- **TSan `search_server` (`-fsanitize=thread -g`)**:
+- **TSan `search_server` (`port 18081`, `-fsanitize=thread -g`)**:
   ```text
-  stress_test PASSED: threads=32 total_ops=28864 elapsed=3.494s throughput=8261.1 ops/s stats={'docs': 10, 'vocab': 4, 'version': 9610, 'cache_size': 128, 'cache_cap': 128, 'hits': 1406, 'misses': 8194, 'evictions': 4673, 'stale': 2929}
-  [tsan] server_exit=0 stress_exit=0 (0 ThreadSanitizer warnings)
+  stress_test PASSED (./build/tsan/search_server): threads=32 total_ops=6464 elapsed=0.736s throughput=8779.0 ops/s stats={'docs': 294, 'vocab': 204, 'version': 1692, 'cache_size': 9, 'cache_cap': 256, 'hits': 1040, 'misses': 3440, 'evictions': 0, 'stale': 2011}
   ```
+  Clean `SIGTERM` exit (`0`) with **0 ThreadSanitizer warnings**.
 
-### 3. Benchmark: Sharded LRU Cache OFF vs ON (`scripts/benchmark.py`)
+### 3. C++ In-Process Release Benchmark (`./build/release/benchmark`)
+Corpus: `5,000` docs (`25`–`40` tokens/doc, `600`-term vocab, `300` topic buckets), `8,000` queries/run (`top_k=10`, `cache_cap=1024`, `cache_shards=16`):
+
+#### Single-Thread LRU ON vs OFF (80/20 hot/cold)
+| Workload | QPS | avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | hit% | evictions | stale_evictions |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `1T LRU OFF (cap=0)` | 11233.7 | 0.0890 | 0.1012 | 0.1144 | 0.1541 | 0.00% | 0 | 0 |
+| `1T LRU ON (cap=1024, shards=16)` | 170418.4 | 0.0058 | 0.0005 | 0.0226 | 0.0612 | 79.60% | 608 | 0 |
+
+- **1T Speedup (`LRU ON` vs `OFF`)**: **15.17x**
+
+#### `ThreadPool` Scaling (`1`, `4`, `8`, `16` workers, 80/20 hot/cold)
+| Workload | QPS | avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | hit% | evictions | stale_evictions |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `1T Pool LRU OFF` | 11135.5 | 0.0897 | 0.1035 | 0.1117 | 0.1303 | 0.00% | 0 | 0 |
+| `4T Pool LRU OFF` | 39105.8 | 0.1020 | 0.1056 | 0.1611 | 0.1707 | 0.00% | 0 | 0 |
+| `8T Pool LRU OFF` | 70282.5 | 0.1134 | 0.1121 | 0.1713 | 0.1878 | 0.00% | 0 | 0 |
+| `16T Pool LRU OFF` | 96481.2 | 0.1644 | 0.1734 | 0.2082 | 0.3176 | 0.00% | 0 | 0 |
+| `1T Pool LRU ON` | 164130.9 | 0.0060 | 0.0005 | 0.0230 | 0.0638 | 79.60% | 608 | 0 |
+| `4T Pool LRU ON` | 542560.2 | 0.0071 | 0.0007 | 0.0305 | 0.0779 | 79.49% | 608 | 0 |
+| `8T Pool LRU ON` | 993941.8 | 0.0076 | 0.0007 | 0.0328 | 0.0828 | 79.40% | 608 | 0 |
+| `16T Pool LRU ON` | 1244253.9 | 0.0112 | 0.0011 | 0.0428 | 0.1180 | 79.22% | 608 | 0 |
+
+#### Cold Unique vs Warm 80/20 vs Periodic Document Updates
+| Workload | QPS | avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | hit% | evictions | stale_evictions |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Cold unique queries | 43137.9 | 0.0231 | 0.0188 | 0.0569 | 0.0613 | 0.00% | 6976 | 0 |
+| Warm 80/20 queries | 167647.3 | 0.0059 | 0.0005 | 0.0228 | 0.0623 | 79.60% | 608 | 0 |
+| Mixed 80/20 + update every 200 | 43030.6 | 0.0230 | 0.0006 | 0.1098 | 0.1170 | 64.18% | 608 | 1234 |
+| Mixed 80/20 + update every 25 | 13036.3 | 0.0753 | 0.1101 | 0.1224 | 0.1432 | 19.54% | 608 | 4805 |
+
+### 4. TCP Wire Benchmark (`scripts/benchmark.py`)
 
 #### 2,000-Document Corpus (`python3 scripts/benchmark.py --bin ./build/release/search_server`)
 | Workload | Ops | Elapsed | Throughput (ops/s) | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Cache Hit Rate |
