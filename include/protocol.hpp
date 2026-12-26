@@ -16,6 +16,7 @@ namespace search::protocol {
 
 inline constexpr std::size_t kMaxDocIdBytes = 4096;
 inline constexpr std::size_t kMaxSearchK = 10000;
+inline constexpr std::size_t kMaxLineBytes = 1024 * 1024;
 
 enum class CommandType {
     Ping,
@@ -62,6 +63,15 @@ inline bool is_valid_text(std::string_view text) noexcept {
     return true;
 }
 
+inline bool is_blank(std::string_view text) noexcept {
+    for (unsigned char ch : text) {
+        if (std::isspace(ch) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline Command make_error(std::string msg) {
     Command cmd;
     cmd.type = CommandType::Invalid;
@@ -89,9 +99,13 @@ inline bool parse_positive_k(std::string_view token, std::size_t& out_k) {
     return true;
 }
 
-inline Command parse_command(std::string_view raw_line) {
+inline Command parse_command(std::string_view raw_line,
+                             std::size_t max_line_bytes = kMaxLineBytes) {
     while (!raw_line.empty() && (raw_line.back() == '\r' || raw_line.back() == '\n')) {
         raw_line.remove_suffix(1);
+    }
+    if (raw_line.size() > max_line_bytes) {
+        return make_error("line too long");
     }
     if (raw_line.empty()) {
         return make_error("empty command");
@@ -172,7 +186,7 @@ inline Command parse_command(std::string_view raw_line) {
             return make_error("invalid k (must be 1..10000)");
         }
         const std::string_view query = rest.substr(sp2 + 1);
-        if (query.empty() || !is_valid_text(query)) {
+        if (query.empty() || is_blank(query) || !is_valid_text(query)) {
             return make_error("invalid query");
         }
         Command cmd;

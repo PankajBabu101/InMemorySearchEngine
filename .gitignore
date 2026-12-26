@@ -25,6 +25,7 @@ Testing/
 *.d
 search_server
 benchmark
+tcp_benchmark
 test_unit
 test_lru
 test_milestone_2

@@ -39,6 +39,9 @@ target_link_libraries(search_server PRIVATE search_compile_options)
 add_executable(benchmark src/benchmark.cpp)
 target_link_libraries(benchmark PRIVATE search_compile_options)
 
+add_executable(tcp_benchmark src/tcp_benchmark.cpp)
+target_link_libraries(tcp_benchmark PRIVATE search_compile_options)
+
 add_executable(test_unit tests/test_unit.cpp)
 target_link_libraries(test_unit PRIVATE search_compile_options)
 add_test(NAME milestone_1_unit COMMAND test_unit)

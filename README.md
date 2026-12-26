@@ -23,9 +23,9 @@ A thread-safe C++20 in-memory TF-IDF search engine built from scratch using only
 |                                                                         |
 |  +-------------------------------------------------------------------+  |
 |  |  LRUCache (include/lru_cache.hpp)                                 |  |
-|  |  - 16 shards (SplitMix64 hash -> per-shard std::mutex)            |  |
+|  |  - 16 shards (SplitMix64 hash -> per-shard mutex & stats counters) |  |
 |  |  - std::list + std::unordered_map O(1) get/put/eviction           |  |
-|  |  - Version-tagged lazy O(1) stale eviction on index writes        |  |
+|  |  - Monotonic version guard on put() + lazy O(1) stale eviction    |  |
 |  +----------------------------------+--------------------------------+  |
 |                                     │ miss / version mismatch           |
 |                                     ▼                                   |
@@ -158,7 +158,8 @@ How `Makefile` targets map to CMake/CTest:
 ### Run `search_server` Locally
 ```bash
 ./build/release/search_server --host 127.0.0.1 --port 8080 \
-  --threads 8 --queue-size 1024 --cache-capacity 1024 --cache-shards 16
+  --threads 8 --queue-size 1024 --cache-capacity 1024 --cache-shards 16 \
+  --max-line-bytes 1048576
 ```
 
 ### Example `nc 127.0.0.1 8080` Session
@@ -203,8 +204,8 @@ InMemorySearchEngine/
 ├── README.md                  # Architecture, usage, trade-offs, and measured results
 ├── include/
 │   ├── inverted_index.hpp     # std::shared_mutex postings index, smooth IDF, min-heap top-K
-│   ├── lru_cache.hpp          # 16-shard O(1) LRU cache with version-tagged lazy invalidation
-│   ├── net.hpp                # POSIX non-blocking TCP sockets, pipes, send_all / recv helpers
+│   ├── lru_cache.hpp          # 16-shard O(1) LRU cache, per-shard stats, monotonic version guard
+│   ├── net.hpp                # POSIX non-blocking TCP sockets, pipes, send_all (MSG_NOSIGNAL) / recv
 │   ├── protocol.hpp           # Line protocol parser & command executor
 │   ├── search_engine.hpp      # SearchEngine facade pairing Tokenizer, LRUCache, InvertedIndex
 │   ├── server.hpp             # poll() + wake_pipe reactor dispatching to ThreadPool
@@ -212,7 +213,8 @@ InMemorySearchEngine/
 │   └── tokenizer.hpp          # Lowercasing, stop-word removal, canonical_query_key()
 ├── src/
 │   ├── benchmark.cpp          # In-process C++ Release benchmark (5k docs, 8k queries)
-│   └── server.cpp             # search_server CLI entrypoint & signal-pipe shutdown
+│   ├── server.cpp             # search_server CLI entrypoint & signal-pipe shutdown
+│   └── tcp_benchmark.cpp      # Lightweight multi-threaded C++ TCP load client (no Python GIL)
 ├── tests/
 │   ├── test_unit.cpp          # Tokenizer & InvertedIndex unit tests
 │   ├── test_lru.cpp           # Sharded LRUCache & version invalidation unit tests
@@ -241,20 +243,20 @@ InMemorySearchEngine/
 > **Environment & Hardware:** `Ubuntu 26.04.1 LTS` on WSL2 (`g++ 15.2.0`, `-std=c++20 -Wall -Wextra -Wpedantic`, `CMake 4.2.3`) · **CPU:** `AMD Ryzen 7 5800HS with Radeon Graphics` (**8 physical cores / 16 SMT threads**, 1 socket) · **RAM:** `3.5 GiB` assigned to WSL2 (`1.0 GiB` swap).
 
 ### 1. Unit, Concurrency & ThreadSanitizer Tests (`ctest`)
-All 4 test suites passed with **0 compiler warnings** and **0 data races**:
-- **Debug (`build/debug`)**: `4/4` passed (`0.25s`) — `milestone_1_unit` (`0.06s`), `milestone_2_lru` (`0.03s`), `milestone_2_unit` (`0.06s`), `milestone_3_unit` (`0.05s`).
-- **ThreadSanitizer (`build/tsan`, `-fsanitize=thread -g`)**: `4/4` passed (`0.42s`) — `milestone_1_unit` (`0.11s`), `milestone_2_lru` (`0.06s`), `milestone_2_unit` (`0.11s`), `milestone_3_unit` (`0.09s`).
-- **Release (`build/release`, `-O3`)**: `4/4` passed (`0.12s`) — `milestone_1_unit` (`0.02s`), `milestone_2_lru` (`0.01s`), `milestone_2_unit` (`0.01s`), `milestone_3_unit` (`0.03s`).
+All 4 test suites (including monotonic version guard, protocol/line-length bounds, index overwrite non-duplication, and abrupt disconnect tests) passed with **0 compiler warnings** and **0 data races**:
+- **Debug (`build/debug`)**: `4/4` passed (`0.20s`) — `milestone_1_unit` (`0.04s`), `milestone_2_lru` (`0.01s`), `milestone_2_unit` (`0.04s`), `milestone_3_unit` (`0.05s`).
+- **ThreadSanitizer (`build/tsan`, `-fsanitize=thread -g`)**: `4/4` passed (`0.37s`) — `milestone_1_unit` (`0.08s`), `milestone_2_lru` (`0.05s`), `milestone_2_unit` (`0.10s`), `milestone_3_unit` (`0.09s`).
+- **Release (`build/release`, `-O3`)**: `4/4` passed (`0.13s`) — `milestone_1_unit` (`0.01s`), `milestone_2_lru` (`0.01s`), `milestone_2_unit` (`0.01s`), `milestone_3_unit` (`0.04s`).
 
 ### 2. 32-Thread Mixed TCP Stress Test (`scripts/verify_milestone_4.sh`)
 Running `tests/stress_test.py` (`32` threads × `200` ops mixing `70% SEARCH`, `20% INDEX`, `10% DELETE` against `search_server --threads 8 --queue-size 1024 --cache-capacity 256 --cache-shards 16`):
 - **Debug `search_server` (`port 18080`)**:
   ```text
-  stress_test PASSED (./build/debug/search_server): threads=32 total_ops=6464 elapsed=0.812s throughput=7965.3 ops/s stats={'docs': 294, 'vocab': 204, 'version': 1692, 'cache_size': 11, 'cache_cap': 256, 'hits': 1228, 'misses': 3252, 'evictions': 0, 'stale': 2105}
+  stress_test PASSED (./build/debug/search_server): threads=32 total_ops=6464 elapsed=0.836s throughput=7727.6 ops/s stats={'docs': 294, 'vocab': 204, 'version': 1692, 'cache_size': 9, 'cache_cap': 256, 'hits': 1186, 'misses': 3294, 'evictions': 0, 'stale': 2163}
   ```
 - **TSan `search_server` (`port 18081`, `-fsanitize=thread -g`)**:
   ```text
-  stress_test PASSED (./build/tsan/search_server): threads=32 total_ops=6464 elapsed=0.736s throughput=8779.0 ops/s stats={'docs': 294, 'vocab': 204, 'version': 1692, 'cache_size': 9, 'cache_cap': 256, 'hits': 1040, 'misses': 3440, 'evictions': 0, 'stale': 2011}
+  stress_test PASSED (./build/tsan/search_server): threads=32 total_ops=6464 elapsed=0.768s throughput=8421.3 ops/s stats={'docs': 294, 'vocab': 204, 'version': 1692, 'cache_size': 11, 'cache_cap': 256, 'hits': 1074, 'misses': 3406, 'evictions': 0, 'stale': 1972}
   ```
   Clean `SIGTERM` exit (`0`) with **0 ThreadSanitizer warnings**.
 
@@ -264,34 +266,34 @@ Corpus: `5,000` docs (`25`–`40` tokens/doc, `600`-term vocab, `300` topic buck
 #### Single-Thread LRU ON vs OFF (80/20 hot/cold)
 | Workload | QPS | avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | hit% | evictions | stale_evictions |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `1T LRU OFF (cap=0)` | 11233.7 | 0.0890 | 0.1012 | 0.1144 | 0.1541 | 0.00% | 0 | 0 |
-| `1T LRU ON (cap=1024, shards=16)` | 170418.4 | 0.0058 | 0.0005 | 0.0226 | 0.0612 | 79.60% | 608 | 0 |
+| `1T LRU OFF (cap=0)` | 11654.0 | 0.0857 | 0.0985 | 0.1074 | 0.1307 | 0.00% | 0 | 0 |
+| `1T LRU ON (cap=1024, shards=16)` | 168870.1 | 0.0059 | 0.0006 | 0.0226 | 0.0613 | 79.60% | 608 | 0 |
 
-- **1T Speedup (`LRU ON` vs `OFF`)**: **15.17x**
+- **1T Speedup (`LRU ON` vs `OFF`)**: **14.49x**
 
 #### `ThreadPool` Scaling (`1`, `4`, `8`, `16` workers, 80/20 hot/cold)
 | Workload | QPS | avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | hit% | evictions | stale_evictions |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `1T Pool LRU OFF` | 11135.5 | 0.0897 | 0.1035 | 0.1117 | 0.1303 | 0.00% | 0 | 0 |
-| `4T Pool LRU OFF` | 39105.8 | 0.1020 | 0.1056 | 0.1611 | 0.1707 | 0.00% | 0 | 0 |
-| `8T Pool LRU OFF` | 70282.5 | 0.1134 | 0.1121 | 0.1713 | 0.1878 | 0.00% | 0 | 0 |
-| `16T Pool LRU OFF` | 96481.2 | 0.1644 | 0.1734 | 0.2082 | 0.3176 | 0.00% | 0 | 0 |
-| `1T Pool LRU ON` | 164130.9 | 0.0060 | 0.0005 | 0.0230 | 0.0638 | 79.60% | 608 | 0 |
-| `4T Pool LRU ON` | 542560.2 | 0.0071 | 0.0007 | 0.0305 | 0.0779 | 79.49% | 608 | 0 |
-| `8T Pool LRU ON` | 993941.8 | 0.0076 | 0.0007 | 0.0328 | 0.0828 | 79.40% | 608 | 0 |
-| `16T Pool LRU ON` | 1244253.9 | 0.0112 | 0.0011 | 0.0428 | 0.1180 | 79.22% | 608 | 0 |
+| `1T Pool LRU OFF` | 11398.6 | 0.0876 | 0.1007 | 0.1097 | 0.1299 | 0.00% | 0 | 0 |
+| `4T Pool LRU OFF` | 45437.4 | 0.0878 | 0.1007 | 0.1111 | 0.1352 | 0.00% | 0 | 0 |
+| `8T Pool LRU OFF` | 74096.9 | 0.1075 | 0.1067 | 0.1664 | 0.1817 | 0.00% | 0 | 0 |
+| `16T Pool LRU OFF` | 101386.3 | 0.1556 | 0.1709 | 0.1922 | 0.2556 | 0.00% | 0 | 0 |
+| `1T Pool LRU ON` | 164951.7 | 0.0060 | 0.0005 | 0.0225 | 0.0639 | 79.60% | 608 | 0 |
+| `4T Pool LRU ON` | 585133.4 | 0.0066 | 0.0006 | 0.0250 | 0.0718 | 79.49% | 608 | 0 |
+| `8T Pool LRU ON` | 1041400.8 | 0.0072 | 0.0007 | 0.0296 | 0.0754 | 79.36% | 608 | 0 |
+| `16T Pool LRU ON` | 1209517.1 | 0.0117 | 0.0011 | 0.0476 | 0.1362 | 79.19% | 608 | 0 |
 
-> **Hardware scaling note (`8T → 16T`):** Because the host CPU has **8 physical cores / 16 SMT threads**, `1T → 4T → 8T` scales across dedicated physical cores (`164.1k → 542.6k → 993.9k QPS`, **6.06×**), while `8T → 16T` hits physical core saturation and adds only SMT headroom (`+25%` QPS, avg latency rising from `0.0076 ms` to `0.0112 ms`).
+> **Hardware scaling note (`8T → 16T`):** Because the host CPU has **8 physical cores / 16 SMT threads**, `1T → 4T → 8T` scales across dedicated physical cores (`165.0k → 585.1k → 1,041.4k QPS`, **6.31×**), while `8T → 16T` hits physical core saturation and adds only SMT headroom (`+16%` QPS, avg latency rising from `0.0072 ms` to `0.0117 ms`). Moving cache stats counters into aligned per-shard fields cut cross-core cache-line bouncing on `4T` (`542.6k → 585.1k`) and `8T` (`993.9k → 1,041.4k`).
 
 #### Cold Unique vs Warm 80/20 vs Periodic Document Updates
 | Workload | QPS | avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | hit% | evictions | stale_evictions |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Cold unique queries | 43137.9 | 0.0231 | 0.0188 | 0.0569 | 0.0613 | 0.00% | 6976 | 0 |
-| Warm 80/20 queries | 167647.3 | 0.0059 | 0.0005 | 0.0228 | 0.0623 | 79.60% | 608 | 0 |
-| Mixed 80/20 + update every 200 | 43030.6 | 0.0230 | 0.0006 | 0.1098 | 0.1170 | 64.18% | 608 | 1234 |
-| Mixed 80/20 + update every 25 | 13036.3 | 0.0753 | 0.1101 | 0.1224 | 0.1432 | 19.54% | 608 | 4805 |
+| Cold unique queries | 42766.9 | 0.0233 | 0.0187 | 0.0576 | 0.0621 | 0.00% | 6976 | 0 |
+| Warm 80/20 queries | 166351.4 | 0.0060 | 0.0006 | 0.0233 | 0.0618 | 79.60% | 608 | 0 |
+| Mixed 80/20 + update every 200 | 43559.6 | 0.0227 | 0.0006 | 0.1083 | 0.1155 | 64.18% | 608 | 1234 |
+| Mixed 80/20 + update every 25 | 13025.7 | 0.0753 | 0.1099 | 0.1228 | 0.1426 | 19.54% | 608 | 4805 |
 
-> **Benchmark note — Cold unique (`43,137.9 QPS`) vs `1T LRU OFF` (`11,233.7 QPS`):** Both achieve `0%` hits, but `1T LRU OFF` runs the `80/20` query set whose hot queries always pair **two** heavy biased common terms (`term0..59`, selected at `20%` bias plus uniform baseline in `src/benchmark.cpp`) with a `topic` bucket, scanning large posting lists per query. `Cold unique` pairs an absent `uniqueq<i>` token (`0` postings) with a **single** uniformly sampled term (`term0..599`, 90% in the sparser `60..599` range) and a `topic` term, scanning much shorter posting lists.
+> **Benchmark note — Cold unique (`42,766.9 QPS`) vs `1T LRU OFF` (`11,654.0 QPS`):** Both achieve `0%` hits, but `1T LRU OFF` runs the `80/20` query set whose hot queries always pair **two** heavy biased common terms (`term0..59`, selected at `20%` bias plus uniform baseline in `src/benchmark.cpp`) with a `topic` bucket, scanning large posting lists per query. `Cold unique` pairs an absent `uniqueq<i>` token (`0` postings) with a **single** uniformly sampled term (`term0..599`, 90% in the sparser `60..599` range) and a `topic` term, scanning much shorter posting lists.
 
 ### 4. TCP Wire Benchmark (`scripts/benchmark.py`)
 
@@ -317,3 +319,12 @@ Corpus: `5,000` docs (`25`–`40` tokens/doc, `600`-term vocab, `300` topic buck
 | 16T Mixed (`12R/4W`, Cache ON) | 4000 | 0.579s | 6912.8 | 2.059 | 1.593 | 5.249 | 10.285 | 48.1% |
 
 - `Speedup (Cache ON vs OFF)`: **6.83x** (1T, p99 `3.141ms` → `0.174ms`), **1.52x** (16T, p99 `13.302ms` → `6.030ms`) | Mixed `stale_evictions=937`.
+
+### 5. C++ TCP Load Client (`./build/release/tcp_benchmark`)
+Isolates TCP server throughput from Python thread/GIL overhead (`2,000`-doc corpus, `search_server --threads 8 --queue-size 1024 --cache-capacity 1024 --cache-shards 16`):
+
+```text
+tcp_benchmark (search, threads=1, ops=2000): elapsed=0.170s throughput=11733.0 ops/s avg=0.085ms p50=0.080ms p95=0.113ms p99=0.142ms
+tcp_benchmark (search, threads=16, ops=16000): elapsed=0.248s throughput=64617.8 ops/s avg=0.223ms p50=0.219ms p95=0.362ms p99=0.441ms
+tcp_benchmark (mixed, threads=16, ops=8000): elapsed=0.161s throughput=49669.4 ops/s avg=0.284ms p50=0.243ms p95=0.601ms p99=0.895ms
+```

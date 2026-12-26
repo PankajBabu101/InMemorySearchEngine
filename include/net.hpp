@@ -144,6 +144,9 @@ inline std::uint16_t get_bound_port(int listen_fd) noexcept {
 }
 
 inline bool send_all(int fd, std::string_view data, int timeout_ms = 5000) noexcept {
+    if (fd < 0) {
+        return false;
+    }
     std::size_t offset = 0;
     while (offset < data.size()) {
         const ssize_t n = ::send(fd,
@@ -240,7 +243,10 @@ inline int connect_tcp(const std::string& host,
     return conn_fd;
 }
 
-inline bool recv_line(int fd, std::string& read_buf, std::string& out_line) noexcept {
+inline bool recv_line(int fd,
+                      std::string& read_buf,
+                      std::string& out_line,
+                      std::size_t max_line_bytes = 1024 * 1024) noexcept {
     while (true) {
         const std::size_t nl = read_buf.find('\n');
         if (nl != std::string::npos) {
@@ -249,7 +255,10 @@ inline bool recv_line(int fd, std::string& read_buf, std::string& out_line) noex
             if (!out_line.empty() && out_line.back() == '\r') {
                 out_line.pop_back();
             }
-            return true;
+            return out_line.size() <= max_line_bytes;
+        }
+        if (read_buf.size() > max_line_bytes) {
+            return false;
         }
         char buf[8192];
         const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);

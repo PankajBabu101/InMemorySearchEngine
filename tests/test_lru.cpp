@@ -109,6 +109,37 @@ void test_version_invalidation() {
     std::cout << "[PASS] test_version_invalidation\n";
 }
 
+void test_put_monotonic_version_guard() {
+    // 1 shard ensures deterministic LRU ordering alongside version checks.
+    search::LRUCache<std::string, int> cache(2, 1);
+
+    cache.put("a", 10, 1);
+    cache.put("b", 200, 5);
+
+    // Slow worker holding older version 2 must not overwrite cached version 5 or promote "b".
+    cache.put("b", 99, 2);
+    REQUIRE(cache.get("b", 5).value() == 200);
+    REQUIRE(!cache.get("b", 2).has_value());  // Re-check misses & purges if stale; restore V5 below.
+
+    cache.put("b", 200, 5);
+    // Access "a" so "a" is MRU and "b" is LRU, then try stale overwrite on "b".
+    REQUIRE(cache.get("a", 1).value() == 10);
+    cache.put("b", 99, 2);
+    // Rejected put must NOT promote "b" over "a"; inserting "c" still evicts "b".
+    cache.put("c", 30, 1);
+    REQUIRE(!cache.get("b", 5).has_value());
+    REQUIRE(cache.get("a", 1).value() == 10);
+    REQUIRE(cache.get("c", 1).value() == 30);
+
+    // Equal and strictly newer versions update normally.
+    cache.put("c", 31, 1);
+    REQUIRE(cache.get("c", 1).value() == 31);
+    cache.put("c", 32, 2);
+    REQUIRE(cache.get("c", 2).value() == 32);
+
+    std::cout << "[PASS] test_put_monotonic_version_guard\n";
+}
+
 void test_sharded_capacity_and_clear() {
     // Odd capacity across 16 shards exercises remainder distribution (100 = 4*7 + 12*6).
     search::LRUCache<std::string, int> cache(100, 16);
@@ -190,6 +221,7 @@ int main() {
     test_capacity_zero();
     test_exact_lru_eviction();
     test_version_invalidation();
+    test_put_monotonic_version_guard();
     test_sharded_capacity_and_clear();
     test_concurrent_stress();
     std::cout << "ALL MILESTONE 2 LRU TESTS PASSED\n";

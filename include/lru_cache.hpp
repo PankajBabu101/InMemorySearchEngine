@@ -62,7 +62,7 @@ public:
     // On version mismatch, lazily purges the stale node in O(1) and returns nullopt.
     std::optional<Value> get(const Key& key, std::uint64_t current_version = 0) {
         if (shards_.empty()) {
-            misses_.fetch_add(1, std::memory_order_relaxed);
+            zero_cap_misses_.fetch_add(1, std::memory_order_relaxed);
             return std::nullopt;
         }
 
@@ -71,25 +71,26 @@ public:
 
         const auto map_it = shard.index.find(key);
         if (map_it == shard.index.end()) {
-            misses_.fetch_add(1, std::memory_order_relaxed);
+            ++shard.misses;
             return std::nullopt;
         }
 
         if (map_it->second->version != current_version) {
             shard.items.erase(map_it->second);
             shard.index.erase(map_it);
-            stale_evictions_.fetch_add(1, std::memory_order_relaxed);
-            misses_.fetch_add(1, std::memory_order_relaxed);
+            ++shard.stale_evictions;
+            ++shard.misses;
             return std::nullopt;
         }
 
         // Move hit node to MRU front in O(1) with zero allocation.
         shard.items.splice(shard.items.begin(), shard.items, map_it->second);
-        hits_.fetch_add(1, std::memory_order_relaxed);
+        ++shard.hits;
         return map_it->second->value;
     }
 
     // Inserts or updates `key` with `value` and `version`, promoting it to MRU front.
+    // Rejects strictly older writes when an existing entry holds a newer version.
     // Evicts the shard's LRU tail in O(1) if the shard is at capacity.
     void put(const Key& key, Value value, std::uint64_t version = 0) {
         if (shards_.empty()) {
@@ -101,6 +102,9 @@ public:
 
         const auto map_it = shard.index.find(key);
         if (map_it != shard.index.end()) {
+            if (map_it->second->version > version) {
+                return;
+            }
             map_it->second->value = std::move(value);
             map_it->second->version = version;
             shard.items.splice(shard.items.begin(), shard.items, map_it->second);
@@ -111,7 +115,7 @@ public:
             const Key& victim_key = shard.items.back().key;
             shard.index.erase(victim_key);
             shard.items.pop_back();
-            evictions_.fetch_add(1, std::memory_order_relaxed);
+            ++shard.evictions;
         }
 
         shard.items.emplace_front(Entry{key, std::move(value), version});
@@ -160,22 +164,33 @@ public:
     std::size_t shard_count() const noexcept { return shards_.size(); }
 
     Stats stats() const {
-        return Stats{
-            hits_.load(std::memory_order_relaxed),
-            misses_.load(std::memory_order_relaxed),
-            evictions_.load(std::memory_order_relaxed),
-            stale_evictions_.load(std::memory_order_relaxed),
-            size(),
-            capacity_,
-            shards_.size()
-        };
+        Stats out;
+        out.capacity = capacity_;
+        out.shards = shards_.size();
+        if (shards_.empty()) {
+            out.misses = zero_cap_misses_.load(std::memory_order_relaxed);
+            return out;
+        }
+        for (const auto& shard_ptr : shards_) {
+            std::lock_guard<std::mutex> lock(shard_ptr->mutex);
+            out.hits += shard_ptr->hits;
+            out.misses += shard_ptr->misses;
+            out.evictions += shard_ptr->evictions;
+            out.stale_evictions += shard_ptr->stale_evictions;
+            out.size += shard_ptr->items.size();
+        }
+        return out;
     }
 
-    void reset_stats() noexcept {
-        hits_.store(0, std::memory_order_relaxed);
-        misses_.store(0, std::memory_order_relaxed);
-        evictions_.store(0, std::memory_order_relaxed);
-        stale_evictions_.store(0, std::memory_order_relaxed);
+    void reset_stats() {
+        zero_cap_misses_.store(0, std::memory_order_relaxed);
+        for (auto& shard_ptr : shards_) {
+            std::lock_guard<std::mutex> lock(shard_ptr->mutex);
+            shard_ptr->hits = 0;
+            shard_ptr->misses = 0;
+            shard_ptr->evictions = 0;
+            shard_ptr->stale_evictions = 0;
+        }
     }
 
 private:
@@ -188,7 +203,8 @@ private:
     using ListType = std::list<Entry>;
     using ListIter = typename ListType::iterator;
 
-    struct Shard {
+    // Cache-line isolated shard state: stats sit under shard.mutex to avoid shared atomic bouncing.
+    struct alignas(64) Shard {
         explicit Shard(std::size_t cap) : capacity(cap) {
             index.reserve(cap > 0 ? cap : 1);
         }
@@ -197,6 +213,10 @@ private:
         mutable std::mutex mutex;
         ListType items;
         std::unordered_map<Key, ListIter, Hash> index;
+        std::uint64_t hits = 0;
+        std::uint64_t misses = 0;
+        std::uint64_t evictions = 0;
+        std::uint64_t stale_evictions = 0;
     };
 
     // SplitMix64 finalizer decouples shard selection from unordered_map's
@@ -216,10 +236,7 @@ private:
     Hash hasher_{};
     std::vector<std::unique_ptr<Shard>> shards_;
 
-    std::atomic<std::uint64_t> hits_{0};
-    std::atomic<std::uint64_t> misses_{0};
-    std::atomic<std::uint64_t> evictions_{0};
-    std::atomic<std::uint64_t> stale_evictions_{0};
+    std::atomic<std::uint64_t> zero_cap_misses_{0};
 };
 
 }  // namespace search

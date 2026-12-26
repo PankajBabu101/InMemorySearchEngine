@@ -3,6 +3,7 @@
 #include <future>
 #include <iostream>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -87,10 +88,131 @@ void test_protocol_parsing_and_execution() {
     CHECK(q.response == "BYE\n" && q.close_connection);
 }
 
+void test_protocol_edge_cases() {
+    search::SearchEngine engine(16, 4);
+    auto run = [&](std::string_view line) {
+        return search::protocol::execute_command(search::protocol::parse_command(line), engine);
+    };
+
+    // Malformed, non-positive, overflowing, and oversized k values
+    CHECK(run("SEARCH").response.rfind("ERR ", 0) == 0);
+    CHECK(run("SEARCH 5").response.rfind("ERR ", 0) == 0);
+    CHECK(run("SEARCH 0 consensus").response.rfind("ERR ", 0) == 0);
+    CHECK(run("SEARCH -3 consensus").response.rfind("ERR ", 0) == 0);
+    CHECK(run("SEARCH 5abc consensus").response.rfind("ERR ", 0) == 0);
+    CHECK(run("SEARCH 10001 consensus").response.rfind("ERR ", 0) == 0);
+    CHECK(run("SEARCH 9999999999999999999999 consensus").response.rfind("ERR ", 0) == 0);
+
+    // Trailing args on zero-arg commands & whitespace-only SEARCH queries
+    CHECK(run("PING extra").response.rfind("ERR ", 0) == 0);
+    CHECK(run("STATS extra").response.rfind("ERR ", 0) == 0);
+    CHECK(run("QUIT extra").response.rfind("ERR ", 0) == 0);
+    CHECK(run("SEARCH 5 ").response.rfind("ERR ", 0) == 0);
+    CHECK(run("SEARCH 5    \t ").response.rfind("ERR ", 0) == 0);
+
+    // Oversized command line rejected cleanly at protocol parser boundary
+    const std::string oversized(search::protocol::kMaxLineBytes + 1, 'x');
+    CHECK(run(oversized).response == "ERR line too long\n");
+
+    // Repeated INDEX overwrites must replace old postings without duplicating entries
+    CHECK(run("INDEX d1 alpha beta alpha").response == "OK\n");
+    CHECK(run("INDEX d1 alpha gamma").response == "OK\n");
+    CHECK(run("SEARCH 5 beta").response == "RESULTS 0\nEND_RESULTS\n");
+    const auto alpha_res = run("SEARCH 5 alpha");
+    CHECK(alpha_res.response.rfind("RESULTS 1\nHIT d1 ", 0) == 0);
+    CHECK(run("STATS").response.rfind("STATS docs=1 vocab=2 ", 0) == 0);
+
+    // Overwriting with stop-words removes all old postings cleanly
+    CHECK(run("INDEX d1 the and of").response == "OK\n");
+    CHECK(run("SEARCH 5 alpha").response == "RESULTS 0\nEND_RESULTS\n");
+    CHECK(run("GET d1").response == "DOC the and of\n");
+    CHECK(run("STATS").response.rfind("STATS docs=1 vocab=0 ", 0) == 0);
+
+    // All-stopword and punctuation-only SEARCH queries succeed with 0 hits
+    CHECK(run("SEARCH 5 the and of in").response == "RESULTS 0\nEND_RESULTS\n");
+    CHECK(run("SEARCH 5 !!! ??? ---").response == "RESULTS 0\nEND_RESULTS\n");
+}
+
 std::string read_line(int fd, std::string& buf) {
     std::string line;
     CHECK(search::net::recv_line(fd, buf, line));
     return line;
+}
+
+void test_server_oversized_line_and_abrupt_disconnect() {
+    search::SearchEngine engine(32, 4);
+    engine.add_document("seed_0", "distributed consensus search index");
+
+    search::SearchServer::Config cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.num_workers = 4;
+    cfg.max_queue_size = 64;
+    cfg.max_line_bytes = 64;
+
+    search::SearchServer server(engine, cfg);
+    const std::uint16_t port = server.bound_port();
+    CHECK(port > 0);
+    std::thread srv_thread([&]() { server.run(); });
+
+    // 1. Valid line under max_line_bytes succeeds; oversized line without newline is rejected.
+    {
+        const int fd = search::net::connect_tcp("127.0.0.1", port);
+        CHECK(fd >= 0);
+        std::string buf;
+        CHECK(search::net::send_all(fd, "PING\n"));
+        CHECK(read_line(fd, buf) == "PONG");
+
+        const std::string too_long(80, 'a');
+        CHECK(search::net::send_all(fd, too_long));
+        CHECK(read_line(fd, buf) == "ERR line too long");
+        std::string ignored;
+        CHECK(!search::net::recv_line(fd, buf, ignored));
+        ::close(fd);
+    }
+
+    // 2. Oversized complete line with newline is rejected cleanly.
+    {
+        const int fd = search::net::connect_tcp("127.0.0.1", port);
+        CHECK(fd >= 0);
+        std::string buf;
+        const std::string too_long = "PING " + std::string(80, 'b') + "\n";
+        CHECK(search::net::send_all(fd, too_long));
+        CHECK(read_line(fd, buf) == "ERR line too long");
+        ::close(fd);
+    }
+
+    // 3. Partial line without newline + abrupt disconnect must not index partial doc or crash.
+    {
+        const int fd = search::net::connect_tcp("127.0.0.1", port);
+        CHECK(fd >= 0);
+        CHECK(search::net::send_all(fd, "INDEX orphan_doc ghost"));
+        ::close(fd);
+    }
+
+    // 4. Abrupt disconnect immediately after sending SEARCH exercises MSG_NOSIGNAL send path.
+    for (int i = 0; i < 16; ++i) {
+        const int fd = search::net::connect_tcp("127.0.0.1", port);
+        CHECK(fd >= 0);
+        CHECK(search::net::send_all(fd, "SEARCH 5 distributed consensus\n"));
+        ::shutdown(fd, SHUT_RDWR);
+        ::close(fd);
+    }
+
+    // Verify server survived all boundary & drop scenarios and orphan_doc was never indexed.
+    {
+        const int fd = search::net::connect_tcp("127.0.0.1", port);
+        CHECK(fd >= 0);
+        std::string buf;
+        CHECK(search::net::send_all(fd, "GET orphan_doc\nPING\nQUIT\n"));
+        CHECK(read_line(fd, buf) == "NOT_FOUND");
+        CHECK(read_line(fd, buf) == "PONG");
+        CHECK(read_line(fd, buf) == "BYE");
+        ::close(fd);
+    }
+
+    server.request_stop();
+    srv_thread.join();
 }
 
 void test_search_server_concurrent_tsan() {
@@ -171,6 +293,8 @@ void test_search_server_concurrent_tsan() {
 int main() {
     test_thread_pool_bounded_and_drain();
     test_protocol_parsing_and_execution();
+    test_protocol_edge_cases();
+    test_server_oversized_line_and_abrupt_disconnect();
     test_search_server_concurrent_tsan();
     std::cout << "All Milestone 3 InMemorySearchEngine ThreadPool & Server tests passed!" << std::endl;
     return 0;

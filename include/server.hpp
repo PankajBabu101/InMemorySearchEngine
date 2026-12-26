@@ -35,7 +35,7 @@ public:
         std::uint16_t port = 8080;
         std::size_t num_workers = 8;
         std::size_t max_queue_size = 1024;
-        std::size_t max_line_bytes = 1024 * 1024;
+        std::size_t max_line_bytes = protocol::kMaxLineBytes;
     };
 
     SearchServer(LineHandler handler, Config cfg)
@@ -44,6 +44,9 @@ public:
           pool_(cfg_.num_workers, cfg_.max_queue_size) {
         if (!handler_) {
             throw std::invalid_argument("SearchServer requires a valid line handler");
+        }
+        if (cfg_.max_line_bytes == 0) {
+            throw std::invalid_argument("SearchServer max_line_bytes must be > 0");
         }
         if (!net::create_pipe_nonblocking(wake_pipe_)) {
             throw std::runtime_error("Failed to create server wakeup pipe");
@@ -60,8 +63,8 @@ public:
 
     SearchServer(SearchEngine& engine, Config cfg)
         : SearchServer(
-              [&engine](std::string_view line) {
-                  return protocol::execute_command(protocol::parse_command(line), engine);
+              [&engine, max_line = cfg.max_line_bytes](std::string_view line) {
+                  return protocol::execute_command(protocol::parse_command(line, max_line), engine);
               },
               std::move(cfg)) {}
 
@@ -233,7 +236,12 @@ private:
                 const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
                 if (n > 0) {
                     conn.read_buf.append(buf, static_cast<std::size_t>(n));
-                    if (conn.read_buf.size() > cfg_.max_line_bytes) {
+                    const std::size_t nl = conn.read_buf.find('\n');
+                    const std::size_t cur_line_len =
+                        (nl == std::string::npos) ? conn.read_buf.size() : line_payload_len(conn.read_buf, nl);
+                    const std::size_t max_buf_bytes =
+                        (cfg_.max_line_bytes <= (SIZE_MAX / 4)) ? (cfg_.max_line_bytes * 4) : SIZE_MAX;
+                    if (cur_line_len > cfg_.max_line_bytes || conn.read_buf.size() > max_buf_bytes) {
                         net::send_all(fd, "ERR line too long\n", 200);
                         close_conn(fd);
                         return;
@@ -260,6 +268,10 @@ private:
         }
     }
 
+    static std::size_t line_payload_len(const std::string& buf, std::size_t nl) noexcept {
+        return (nl > 0 && buf[nl - 1] == '\r') ? (nl - 1) : nl;
+    }
+
     bool dispatch_next_line(Conn& conn) {
         if (conn.in_flight) {
             return true;
@@ -268,6 +280,11 @@ private:
         const std::size_t nl = conn.read_buf.find('\n');
         if (nl == std::string::npos) {
             return !conn.peer_eof;
+        }
+
+        if (line_payload_len(conn.read_buf, nl) > cfg_.max_line_bytes) {
+            net::send_all(conn.fd, "ERR line too long\n", 200);
+            return false;
         }
 
         std::string line = conn.read_buf.substr(0, nl);

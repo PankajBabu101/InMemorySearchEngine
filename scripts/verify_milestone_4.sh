@@ -4,10 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "=== 1. Building Debug, ThreadSanitizer, and Release ==="
-make debug
-make tsan
+echo "=== 1. Building & Testing Debug, ThreadSanitizer, and Release ==="
+make test-debug
+make test-tsan
 make release
+ctest --test-dir build/release --output-on-failure
 
 echo "=== 2. Running 32-thread stress test against Debug search_server (port 18080) ==="
 python3 tests/stress_test.py --bin ./build/debug/search_server --port 18080

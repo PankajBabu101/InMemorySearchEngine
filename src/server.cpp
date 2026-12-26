@@ -25,7 +25,7 @@ void signal_handler(int /*signum*/) {
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog
               << " [--host <ip>] [--port <port>] [--threads <n>] [--queue-size <n>]"
-              << " [--cache-capacity <n>] [--cache-shards <n>]\n";
+              << " [--cache-capacity <n>] [--cache-shards <n>] [--max-line-bytes <n>]\n";
 }
 
 bool parse_size_arg(const char* arg, std::size_t& out, bool allow_zero = false) {
@@ -99,6 +99,12 @@ int main(int argc, char** argv) {
             const char* val = need_value(arg);
             if (!val || !parse_size_arg(val, cache_shards)) {
                 std::cerr << "Invalid --cache-shards\n";
+                return 1;
+            }
+        } else if (arg == "--max-line-bytes") {
+            const char* val = need_value(arg);
+            if (!val || !parse_size_arg(val, cfg.max_line_bytes)) {
+                std::cerr << "Invalid --max-line-bytes\n";
                 return 1;
             }
         } else if (arg == "--help" || arg == "-h") {
