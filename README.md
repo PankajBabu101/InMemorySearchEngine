@@ -46,7 +46,7 @@ A thread-safe C++20 in-memory TF-IDF search engine built from scratch using only
 
 ```mermaid
 flowchart TB
-    Client["Client TCP :8080 - PING, INDEX, GET, DELETE, SEARCH, STATS"]
+    Client["Client TCP :8080 - PING, INDEX, GET, DELETE, SEARCH, STATS, QUIT"]
 
     subgraph NetTier["Network and Worker Tier - include/server.hpp, thread_pool.hpp, protocol.hpp"]
         Reactor["SearchServer Reactor - poll loop, wake_pipe, per-conn in_flight guard"]
@@ -59,7 +59,7 @@ flowchart TB
         Facade["SearchEngine Facade"]
         Tok["Tokenizer - lowercase, stop-word filter, canonical_query_key"]
         Cache["LRUCache - 16 shards, per-shard std::mutex, std::list and map"]
-        Stale["Lazy Stale Eviction - cached version differs from index version"]
+        Stale["Local Stale Erasure inside LRUCache::get - version mismatch erase + stale++"]
     end
 
     subgraph IndexTier["Thread-Safe Inverted Index and Ranking - include/inverted_index.hpp"]
@@ -71,24 +71,23 @@ flowchart TB
     Client -->|"TCP request line"| Reactor
     Reactor -->|"try_enqueue line"| Pool
     Pool -.->|"queue full"| Busy
-    Busy -.->|"immediate reply"| Client
+    Busy -.->|"ERR BUSY reply"| Client
     Pool --> Proto
 
-    Proto -->|"SEARCH k query"| Facade
-    Proto -->|"INDEX or DELETE"| Facade
-    Proto -.->|"worker send_all and wake_pipe notify"| Client
+    Proto -->|"INDEX, DELETE, GET, STATS, SEARCH"| Facade
+    Proto -.->|"send_all (incl. PING/PONG, QUIT/BYE) and wake_pipe"| Client
 
-    Facade -->|"normalize and sort terms"| Tok
-    Tok -->|"canonical key + k with version_"| Cache
-    Cache -->|"HIT - O(1) splice to MRU front"| Proto
-    Cache -.->|"version mismatch"| Stale
-    Stale -->|"erase node, increment stale_evictions"| Index
-    Cache -->|"cache miss"| Index
+    Facade -->|"SEARCH: canonical_query_key()"| Tok
+    Facade -->|"SEARCH: cache_.get(key, version_)"| Cache
+    Cache -.->|"version mismatch: local shard erase"| Stale
+    Facade -->|"STATS: cache_stats()"| Cache
+    Facade -.->|"populate on miss if version_ unchanged"| Cache
 
-    Facade -->|"unique_lock mutate and bump version_"| Index
-    Index -->|"shared_lock read"| Postings
+    Facade -->|"SEARCH miss: search_with_version() (shared_lock)"| Index
+    Facade -->|"INDEX or DELETE (unique_lock): bump version_"| Index
+    Facade -->|"GET (shared_lock text) or STATS (counts, version_)"| Index
+    Index -->|"shared_lock postings scan"| Postings
     Postings --> Rank
-    Rank -.->|"cache put if version_ unchanged"| Cache
 
     classDef client fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#0f172a
     classDef net fill:#e0e7ff,stroke:#4f46e5,stroke-width:1.5px,color:#0f172a
@@ -142,19 +141,44 @@ sequenceDiagram
 
 ### Build & Verify (Ubuntu / WSL2)
 ```bash
-make test-debug                    # Debug (-O0 -g) unit tests (4 suites)
-make test-tsan                     # ThreadSanitizer (-fsanitize=thread -g)
+make test-debug                    # Debug (-O0 -g) build + CTest unit/concurrency suites
+make test-tsan                     # ThreadSanitizer (-fsanitize=thread -g) build + CTest
 make release                       # Release (-O3 -DNDEBUG) binaries
+ctest --test-dir build/release --output-on-failure
 
 bash scripts/verify_milestone_4.sh # Full Debug, TSan, Release + 32-thread stress + C++ benchmark
 ./build/release/benchmark        # In-process C++ Release benchmark (5k docs, 8k queries)
 python3 scripts/benchmark.py     # TCP wire benchmark (LRU Cache OFF vs ON)
 ```
 
+How `Makefile` targets map to CMake/CTest:
+- `make test-debug` configures `build/debug` (`-DCMAKE_BUILD_TYPE=Debug`), compiles `search_server`, `benchmark`, and all 4 test binaries (`test_unit`, `test_lru`, `test_milestone_2`, `test_milestone_3`), then runs `ctest --test-dir build/debug --output-on-failure` (executing CTest suites `milestone_1_unit`, `milestone_2_lru`, `milestone_2_unit`, and `milestone_3_unit`).
+- `make test-tsan` configures `build/tsan` with `-DENABLE_TSAN=ON` (`-fsanitize=thread -g -O1`), builds all targets, and runs `ctest` with `TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1"`.
+
 ### Run `search_server` Locally
 ```bash
 ./build/release/search_server --host 127.0.0.1 --port 8080 \
   --threads 8 --queue-size 1024 --cache-capacity 1024 --cache-shards 16
+```
+
+### Example `nc 127.0.0.1 8080` Session
+```text
+$ nc 127.0.0.1 8080
+INDEX d1 distributed search engine
+OK
+INDEX d2 search lru cache
+OK
+SEARCH 5 search engine
+RESULTS 2
+HIT d1 2.405465108108
+HIT d2 1.000000000000
+END_RESULTS
+GET d1
+DOC distributed search engine
+STATS
+STATS docs=2 vocab=5 version=2 cache_size=1 cache_cap=1024 hits=0 misses=1 evictions=0 stale=0
+QUIT
+BYE
 ```
 
 ### Wire Protocol Commands (`\n`-terminated)
@@ -168,9 +192,53 @@ python3 scripts/benchmark.py     # TCP wire benchmark (LRU Cache OFF vs ON)
 
 ---
 
+## Repository Structure
+
+```text
+InMemorySearchEngine/
+├── .github/workflows/ci.yml   # GitHub Actions CI: Debug, TSan, Release + 32-thread stress
+├── CMakeLists.txt             # C++20 targets, -Wall -Wextra -Wpedantic, ENABLE_TSAN option
+├── Makefile                   # Convenience wrappers (debug, release, tsan, test-debug, test-tsan)
+├── LICENSE                    # MIT License
+├── README.md                  # Architecture, usage, trade-offs, and measured results
+├── include/
+│   ├── inverted_index.hpp     # std::shared_mutex postings index, smooth IDF, min-heap top-K
+│   ├── lru_cache.hpp          # 16-shard O(1) LRU cache with version-tagged lazy invalidation
+│   ├── net.hpp                # POSIX non-blocking TCP sockets, pipes, send_all / recv helpers
+│   ├── protocol.hpp           # Line protocol parser & command executor
+│   ├── search_engine.hpp      # SearchEngine facade pairing Tokenizer, LRUCache, InvertedIndex
+│   ├── server.hpp             # poll() + wake_pipe reactor dispatching to ThreadPool
+│   ├── thread_pool.hpp        # Bounded queue + fixed worker pool (ERR BUSY backpressure)
+│   └── tokenizer.hpp          # Lowercasing, stop-word removal, canonical_query_key()
+├── src/
+│   ├── benchmark.cpp          # In-process C++ Release benchmark (5k docs, 8k queries)
+│   └── server.cpp             # search_server CLI entrypoint & signal-pipe shutdown
+├── tests/
+│   ├── test_unit.cpp          # Tokenizer & InvertedIndex unit tests
+│   ├── test_lru.cpp           # Sharded LRUCache & version invalidation unit tests
+│   ├── test_milestone_2.cpp   # Multi-threaded concurrent read/write & cache tests
+│   ├── test_milestone_3.cpp   # TCP server reactor, backpressure & protocol integration tests
+│   └── stress_test.py         # 32-thread mixed SEARCH/INDEX/DELETE TCP stress test
+└── scripts/
+    ├── benchmark.py           # End-to-end TCP wire benchmark (2k & 10k docs)
+    ├── verify_milestone_3.sh  # Debug/TSan build + unit tests + server verification
+    └── verify_milestone_4.sh  # Debug/TSan 32-thread stress + C++ Release benchmark
+```
+
+---
+
+## Known Limitations & Trade-offs
+
+- **In-memory only (no persistence):** Documents and postings live exclusively in RAM (`InvertedIndex`); restarting `search_server` starts empty. Persistence would require adding an append-only WAL or periodic snapshot/restore.
+- **Global index version invalidation:** `LRUCache` stamps entries with a single global `InvertedIndex::version_` counter incremented on every `INDEX` or `DELETE`. Any mutation lazily invalidates all cached `SEARCH` entries on next read (visible in `stale=1234` and `4805` under periodic updates) instead of tracking per-term dependency sets.
+- **Blocking socket writes inside worker threads:** `SearchServer::dispatch_next_line()` invokes `net::send_all(fd, result.response)` synchronously inside the `ThreadPool` worker before returning the descriptor to `completed_` and signaling `wake_pipe_`. Slow or stalled TCP readers can occupy worker threads, though the bounded queue (`ERR BUSY`) caps queued work.
+- **`poll()` reactor & per-connection serialization:** `SearchServer::run()` scans client `pollfd` entries linearly (`O(N)` per wakeup rather than `epoll`/`kqueue`), and `conn.in_flight` limits each TCP socket to one active command at a time to preserve in-order responses instead of out-of-order pipelining.
+
+---
+
 ## Measured Results (Real Observed Outputs)
 
-> Environment: Ubuntu 24.04 on WSL2 (`g++ 15.2.0`, C++20, `-Wall -Wextra -Wpedantic`).
+> **Environment & Hardware:** `Ubuntu 26.04.1 LTS` on WSL2 (`g++ 15.2.0`, `-std=c++20 -Wall -Wextra -Wpedantic`, `CMake 4.2.3`) · **CPU:** `AMD Ryzen 7 5800HS with Radeon Graphics` (**8 physical cores / 16 SMT threads**, 1 socket) · **RAM:** `3.5 GiB` assigned to WSL2 (`1.0 GiB` swap).
 
 ### 1. Unit, Concurrency & ThreadSanitizer Tests (`ctest`)
 All 4 test suites passed with **0 compiler warnings** and **0 data races**:
@@ -213,6 +281,8 @@ Corpus: `5,000` docs (`25`–`40` tokens/doc, `600`-term vocab, `300` topic buck
 | `8T Pool LRU ON` | 993941.8 | 0.0076 | 0.0007 | 0.0328 | 0.0828 | 79.40% | 608 | 0 |
 | `16T Pool LRU ON` | 1244253.9 | 0.0112 | 0.0011 | 0.0428 | 0.1180 | 79.22% | 608 | 0 |
 
+> **Hardware scaling note (`8T → 16T`):** Because the host CPU has **8 physical cores / 16 SMT threads**, `1T → 4T → 8T` scales across dedicated physical cores (`164.1k → 542.6k → 993.9k QPS`, **6.06×**), while `8T → 16T` hits physical core saturation and adds only SMT headroom (`+25%` QPS, avg latency rising from `0.0076 ms` to `0.0112 ms`).
+
 #### Cold Unique vs Warm 80/20 vs Periodic Document Updates
 | Workload | QPS | avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | hit% | evictions | stale_evictions |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -220,6 +290,8 @@ Corpus: `5,000` docs (`25`–`40` tokens/doc, `600`-term vocab, `300` topic buck
 | Warm 80/20 queries | 167647.3 | 0.0059 | 0.0005 | 0.0228 | 0.0623 | 79.60% | 608 | 0 |
 | Mixed 80/20 + update every 200 | 43030.6 | 0.0230 | 0.0006 | 0.1098 | 0.1170 | 64.18% | 608 | 1234 |
 | Mixed 80/20 + update every 25 | 13036.3 | 0.0753 | 0.1101 | 0.1224 | 0.1432 | 19.54% | 608 | 4805 |
+
+> **Benchmark note — Cold unique (`43,137.9 QPS`) vs `1T LRU OFF` (`11,233.7 QPS`):** Both achieve `0%` hits, but `1T LRU OFF` runs the `80/20` query set whose hot queries always pair **two** heavy biased common terms (`term0..59`, selected at `20%` bias plus uniform baseline in `src/benchmark.cpp`) with a `topic` bucket, scanning large posting lists per query. `Cold unique` pairs an absent `uniqueq<i>` token (`0` postings) with a **single** uniformly sampled term (`term0..599`, 90% in the sparser `60..599` range) and a `topic` term, scanning much shorter posting lists.
 
 ### 4. TCP Wire Benchmark (`scripts/benchmark.py`)
 
@@ -232,7 +304,8 @@ Corpus: `5,000` docs (`25`–`40` tokens/doc, `600`-term vocab, `300` topic buck
 | 16T Concurrent `SEARCH` (Cache ON, 16 shards) | 6400 | 0.765s | 8362.5 | 1.860 | 1.659 | 3.852 | 5.181 | 99.8% |
 | 16T Mixed (`12R/4W`, Cache ON) | 4000 | 0.502s | 7968.9 | 1.927 | 1.741 | 3.927 | 5.131 | 16.4% |
 
-- `Speedup (Cache ON vs OFF)`: **2.00x** (1T), **1.02x** (16T TCP loopback-bound at ~8.3k ops/s) | Mixed `stale_evictions=1952`.
+- `Speedup (Cache ON vs OFF)`: **2.00x** (1T), **1.02x** (16T) | Mixed `stale_evictions=1952`.
+- **Loopback / harness floor note:** On 2,000 docs, `1T` cached (`8,145.3 ops/s`, `p50=0.120 ms`) and `16T` cached (`8,362.5 ops/s`) flatten against a **`~0.12 ms` WSL2 loopback and Python socket/GIL synchronous round-trip floor** (`SearchClient.search()`). At `10,000` docs below, larger index scans expose the real server concurrency speedup (**6.83×** on `1T`, **1.52×** on `16T`).
 
 #### 10,000-Document Corpus (`python3 scripts/benchmark.py --bin ./build/release/search_server --docs 10000 --seq-ops 1000 --conc-ops 200`)
 | Workload | Ops | Elapsed | Throughput (ops/s) | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Cache Hit Rate |
