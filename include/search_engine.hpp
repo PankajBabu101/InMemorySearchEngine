@@ -15,16 +15,18 @@
 namespace search {
 
 /**
- * @brief Cached search facade pairing InvertedIndex with a sharded, version-tagged LRUCache.
+ * @brief Cached search facade pairing InvertedIndex with a sharded, term-epoch-tagged LRUCache.
  *
- * Queries normalize via Tokenizer::canonical_query_key() so equivalent queries share cache
- * slots. Every cached entry is tagged with the index mutation version observed during search;
- * index writes bump version_, causing lazy O(1) stale eviction on subsequent reads.
+ * Queries normalize once via Tokenizer::unique_terms() and join_canonical() so equivalent
+ * queries share cache slots. Every cached entry carries the hashed per-term epoch signature
+ * observed under InvertedIndex's shared_lock, so writes to unrelated terms never invalidate
+ * healthy cached queries.
  */
 class SearchEngine {
 public:
     using Results = std::vector<InvertedIndex::SearchResult>;
     using CacheStats = LRUCache<std::string, Results>::Stats;
+    using TermEpochs = LRUCache<std::string, Results>::TermEpochs;
 
     explicit SearchEngine(std::size_t cache_capacity = 1024, std::size_t cache_shards = 16)
         : cache_(cache_capacity, cache_shards) {}
@@ -50,27 +52,38 @@ public:
             return {};
         }
 
-        const std::string canonical = Tokenizer::canonical_query_key(query);
-        if (canonical.empty()) {
+        const std::vector<std::string> terms = Tokenizer::unique_terms(query);
+        if (terms.empty()) {
             return {};
         }
 
-        const std::string cache_key = canonical + "#" + std::to_string(k);
-        const std::uint64_t current_version = index_.version();
+        const std::string cache_key = Tokenizer::join_canonical(terms) + "#" + std::to_string(k);
+        auto is_fresh = [this](const TermEpochs& epochs) noexcept {
+            return index_.term_epochs_match(epochs);
+        };
 
-        if (auto cached = cache_.get(cache_key, current_version); cached.has_value()) {
+        if (auto cached = cache_.get_if_fresh(cache_key, is_fresh); cached.has_value()) {
             return *cached;
         }
 
-        InvertedIndex::VersionedResults vr = index_.search_with_version(query, k);
-        if (index_.version() == vr.version) {
-            cache_.put(cache_key, vr.results, vr.version);
+        InvertedIndex::VersionedResults vr = index_.search_with_epochs(terms, k);
+        if (index_.term_epochs_match(vr.term_epochs)) {
+            cache_.put_versioned(
+                cache_key, vr.results, vr.version, std::move(vr.term_epochs), is_fresh);
         }
         return vr.results;
     }
 
     CacheStats cache_stats() const {
         return cache_.stats();
+    }
+
+    double avg_doc_len() const {
+        return index_.avg_doc_len();
+    }
+
+    std::optional<std::size_t> doc_length(const std::string& doc_id) const {
+        return index_.doc_length(doc_id);
     }
 
     std::size_t document_count() const {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -21,16 +22,25 @@
 namespace search {
 
 /**
- * @brief Thread-safe in-memory inverted index supporting TF-IDF top-K search.
+ * @brief Thread-safe in-memory inverted index supporting Okapi BM25 top-K search
+ *        and per-term epoch invalidation.
  *
  * Uses std::shared_mutex so concurrent searches execute in parallel under shared_lock
- * while add_document() / remove_document() mutate the document store and postings under unique_lock.
+ * while add_document() / remove_document() update postings, avg_doc_len, global version_,
+ * and affected hashed term-epoch buckets under unique_lock.
  */
 class InvertedIndex {
 public:
+    static constexpr double kBm25K1 = 1.2;
+    static constexpr double kBm25B = 0.75;
+    static constexpr std::size_t kTermEpochBuckets = 8192;
+
+    using TermEpochs = std::vector<std::pair<std::size_t, std::uint64_t>>;
+
     struct Posting {
         std::string doc_id;
         std::size_t tf = 0;
+        std::size_t doc_len = 0;
     };
 
     struct SearchResult {
@@ -41,6 +51,7 @@ public:
     struct VersionedResults {
         std::vector<SearchResult> results;
         std::uint64_t version = 0;
+        TermEpochs term_epochs;
     };
 
     InvertedIndex() = default;
@@ -51,6 +62,23 @@ public:
     InvertedIndex(InvertedIndex&&) = delete;
     InvertedIndex& operator=(InvertedIndex&&) = delete;
 
+    static std::size_t term_bucket(std::string_view term) noexcept {
+        constexpr std::uint64_t kOffsetBasis = 14695981039346656037ULL;
+        constexpr std::uint64_t kPrime = 1099511628211ULL;
+        std::uint64_t hash = kOffsetBasis;
+        for (unsigned char ch : term) {
+            hash ^= ch;
+            hash *= kPrime;
+        }
+        return static_cast<std::size_t>(hash & (kTermEpochBuckets - 1));
+    }
+
+    static double bm25_idf(std::size_t num_docs, std::size_t doc_freq) noexcept {
+        const double n = static_cast<double>(num_docs);
+        const double df = static_cast<double>(doc_freq);
+        return std::log(1.0 + (n - df + 0.5) / (df + 0.5));
+    }
+
     /**
      * @brief Index a new document or replace an existing document with the same doc_id.
      */
@@ -59,19 +87,30 @@ public:
             throw std::invalid_argument("doc_id must not be empty");
         }
 
-        std::vector<std::string> tokens = Tokenizer::tokenize(text);
+        const std::vector<std::string> tokens = Tokenizer::tokenize(text);
+        const std::size_t new_len = tokens.size();
         std::unordered_map<std::string, std::size_t> term_freqs;
+        term_freqs.reserve(tokens.size());
         for (const std::string& term : tokens) {
             ++term_freqs[term];
         }
 
+        std::vector<std::size_t> affected_buckets;
+        affected_buckets.reserve(term_freqs.size() * 2);
+        for (const auto& [term, _] : term_freqs) {
+            affected_buckets.push_back(term_bucket(term));
+        }
+
         std::unique_lock<std::shared_mutex> lock(mutex_);
-        remove_document_locked(doc_id);
+        remove_document_locked(doc_id, &affected_buckets);
 
         for (const auto& [term, tf] : term_freqs) {
-            index_[term].push_back(Posting{doc_id, tf});
+            index_[term].push_back(Posting{doc_id, tf, new_len});
         }
-        documents_.emplace(doc_id, Document{doc_id, std::move(text), std::move(term_freqs)});
+        total_doc_len_ += new_len;
+        documents_.emplace(doc_id, Document{doc_id, std::move(text), new_len, std::move(term_freqs)});
+
+        bump_buckets(affected_buckets);
         version_.fetch_add(1, std::memory_order_release);
     }
 
@@ -80,9 +119,11 @@ public:
      * @return true if doc_id existed and was removed, false otherwise.
      */
     bool remove_document(const std::string& doc_id) {
+        std::vector<std::size_t> affected_buckets;
         std::unique_lock<std::shared_mutex> lock(mutex_);
-        const bool removed = remove_document_locked(doc_id);
+        const bool removed = remove_document_locked(doc_id, &affected_buckets);
         if (removed) {
+            bump_buckets(affected_buckets);
             version_.fetch_add(1, std::memory_order_release);
         }
         return removed;
@@ -95,6 +136,10 @@ public:
         std::unique_lock<std::shared_mutex> lock(mutex_);
         documents_.clear();
         index_.clear();
+        total_doc_len_ = 0;
+        for (auto& epoch : term_epochs_) {
+            epoch.fetch_add(1, std::memory_order_release);
+        }
         version_.fetch_add(1, std::memory_order_release);
     }
 
@@ -102,46 +147,73 @@ public:
         return version_.load(std::memory_order_acquire);
     }
 
+    bool term_epochs_match(const TermEpochs& signature) const noexcept {
+        for (const auto& [bucket, expected_epoch] : signature) {
+            if (bucket >= kTermEpochBuckets ||
+                term_epochs_[bucket].load(std::memory_order_acquire) != expected_epoch) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
-     * @brief Rank matching documents via smooth TF-IDF and extract top-K with a min-heap,
-     * returning both results and the index mutation version observed under shared_lock.
+     * @brief Rank matching documents via Okapi BM25 from pre-tokenized sorted unique query terms,
+     * returning top-K results, global version, and the term-epoch signature observed under shared_lock.
      */
-    VersionedResults search_with_version(std::string_view query, std::size_t k) const {
-        if (k == 0) {
-            return {{}, version_.load(std::memory_order_acquire)};
+    VersionedResults search_with_epochs(const std::vector<std::string>& query_terms,
+                                          std::size_t k) const {
+        if (k == 0 || query_terms.empty()) {
+            return {{}, version_.load(std::memory_order_acquire), {}};
         }
 
-        const std::vector<std::string> query_terms = Tokenizer::unique_terms(query);
-        if (query_terms.empty()) {
-            return {{}, version_.load(std::memory_order_acquire)};
+        std::vector<std::size_t> buckets;
+        buckets.reserve(query_terms.size());
+        for (const std::string& term : query_terms) {
+            buckets.push_back(term_bucket(term));
         }
+        std::sort(buckets.begin(), buckets.end());
+        buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
 
         std::unordered_map<std::string, double> scores;
         std::uint64_t observed_version = 0;
+        TermEpochs observed_epochs;
+        observed_epochs.reserve(buckets.size());
+
         {
             std::shared_lock<std::shared_mutex> lock(mutex_);
             observed_version = version_.load(std::memory_order_acquire);
-            if (documents_.empty()) {
-                return {{}, observed_version};
+            for (const std::size_t b : buckets) {
+                observed_epochs.emplace_back(b, term_epochs_[b].load(std::memory_order_acquire));
             }
-            const double n = static_cast<double>(documents_.size());
+            if (documents_.empty()) {
+                return {{}, observed_version, std::move(observed_epochs)};
+            }
+
+            const std::size_t num_docs = documents_.size();
+            const double avg_dl =
+                static_cast<double>(total_doc_len_) / static_cast<double>(num_docs);
+            const double norm_const = kBm25K1 * (1.0 - kBm25B);
+            const double norm_slope = (avg_dl > 0.0) ? (kBm25K1 * kBm25B / avg_dl) : 0.0;
 
             for (const std::string& term : query_terms) {
                 const auto it = index_.find(term);
                 if (it == index_.end() || it->second.empty()) {
                     continue;
                 }
-                const double df = static_cast<double>(it->second.size());
-                const double idf = std::log((n + 1.0) / (df + 1.0)) + 1.0;
+                const double term_scale = bm25_idf(num_docs, it->second.size()) * (kBm25K1 + 1.0);
 
                 for (const Posting& posting : it->second) {
-                    scores[posting.doc_id] += static_cast<double>(posting.tf) * idf;
+                    const double tf = static_cast<double>(posting.tf);
+                    const double denom =
+                        tf + norm_const + norm_slope * static_cast<double>(posting.doc_len);
+                    scores[posting.doc_id] += term_scale * (tf / denom);
                 }
             }
         }
 
         if (scores.empty()) {
-            return {{}, observed_version};
+            return {{}, observed_version, std::move(observed_epochs)};
         }
 
         auto is_better = [](const SearchResult& a, const SearchResult& b) {
@@ -151,7 +223,8 @@ public:
             return a.doc_id < b.doc_id;
         };
 
-        std::priority_queue<SearchResult, std::vector<SearchResult>, decltype(is_better)> min_heap(is_better);
+        std::priority_queue<SearchResult, std::vector<SearchResult>, decltype(is_better)> min_heap(
+            is_better);
         for (const auto& [doc_id, score] : scores) {
             SearchResult candidate{doc_id, score};
             if (min_heap.size() < k) {
@@ -169,13 +242,20 @@ public:
             min_heap.pop();
         }
         std::reverse(results.begin(), results.end());
-        return {std::move(results), observed_version};
+        return {std::move(results), observed_version, std::move(observed_epochs)};
+    }
+
+    VersionedResults search_with_version(std::string_view query, std::size_t k) const {
+        if (k == 0) {
+            return {{}, version_.load(std::memory_order_acquire), {}};
+        }
+        const std::vector<std::string> query_terms = Tokenizer::unique_terms(query);
+        return search_with_epochs(query_terms, k);
     }
 
     /**
-     * @brief Rank matching documents via smooth TF-IDF and extract top-K with a min-heap.
+     * @brief Rank matching documents via Okapi BM25 and extract top-K with a min-heap.
      *
-     * Smooth IDF formula: ln((N + 1) / (df + 1)) + 1.0
      * Ties on equal scores are broken deterministically by doc_id ascending.
      */
     std::vector<SearchResult> search(std::string_view query, std::size_t k) const {
@@ -190,6 +270,22 @@ public:
     std::size_t vocabulary_size() const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
         return index_.size();
+    }
+
+    double avg_doc_len() const {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        return documents_.empty()
+                   ? 0.0
+                   : static_cast<double>(total_doc_len_) / static_cast<double>(documents_.size());
+    }
+
+    std::optional<std::size_t> doc_length(const std::string& doc_id) const {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        const auto it = documents_.find(doc_id);
+        if (it == documents_.end()) {
+            return std::nullopt;
+        }
+        return it->second.doc_len;
     }
 
     std::size_t document_frequency(std::string_view term) const {
@@ -220,16 +316,30 @@ private:
     struct Document {
         std::string doc_id;
         std::string text;
+        std::size_t doc_len = 0;
         std::unordered_map<std::string, std::size_t> term_freqs;
     };
 
-    bool remove_document_locked(const std::string& doc_id) {
+    void bump_buckets(std::vector<std::size_t>& buckets) noexcept {
+        std::sort(buckets.begin(), buckets.end());
+        buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
+        for (const std::size_t b : buckets) {
+            term_epochs_[b].fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    bool remove_document_locked(const std::string& doc_id,
+                                std::vector<std::size_t>* affected_buckets) {
         const auto doc_it = documents_.find(doc_id);
         if (doc_it == documents_.end()) {
             return false;
         }
 
+        total_doc_len_ -= doc_it->second.doc_len;
         for (const auto& [term, _] : doc_it->second.term_freqs) {
+            if (affected_buckets != nullptr) {
+                affected_buckets->push_back(term_bucket(term));
+            }
             const auto idx_it = index_.find(term);
             if (idx_it == index_.end()) {
                 continue;
@@ -253,6 +363,8 @@ private:
 
     mutable std::shared_mutex mutex_;
     std::atomic<std::uint64_t> version_{0};
+    std::array<std::atomic<std::uint64_t>, kTermEpochBuckets> term_epochs_{};
+    std::size_t total_doc_len_ = 0;
     std::unordered_map<std::string, Document> documents_;
     std::unordered_map<std::string, std::vector<Posting>> index_;
 };

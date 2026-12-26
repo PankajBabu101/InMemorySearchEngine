@@ -51,33 +51,78 @@ void test_tokenizer_and_stop_words() {
     CHECK(search::Tokenizer::canonical_query_key(dup_tokens) == "distributed rust system");
 }
 
-void test_tfidf_rare_vs_common_ranking() {
+void test_bm25_rare_vs_common_ranking() {
     search::InvertedIndex idx;
     idx.add_document("d_common_1", "database engine");
     idx.add_document("d_common_2", "database query");
     idx.add_document("d_common_3", "database storage");
     idx.add_document("d_rare", "consensus shard");
 
-    // N = 4: "database" has df = 3 -> idf = ln(5/4) + 1
-    //        "consensus" has df = 1 -> idf = ln(5/2) + 1
-    // Query matching both terms should rank rare-term match above common-term matches.
+    // N = 4, avg_doc_len = 2.0, every doc has doc_len = 2 -> length norm is 1.0 and tf = 1 -> BM25 = idf.
+    // "database" has df = 3 -> idf = ln(1 + (4 - 3 + 0.5)/(3 + 0.5)) = ln(10/7)
+    // "consensus" has df = 1 -> idf = ln(1 + (4 - 1 + 0.5)/(1 + 0.5)) = ln(10/3)
     const auto results = idx.search("database consensus", 4);
     CHECK(results.size() == 4);
     CHECK(results[0].doc_id == "d_rare");
 
-    const double expected_rare = std::log(5.0 / 2.0) + 1.0;
-    const double expected_common = std::log(5.0 / 4.0) + 1.0;
+    const double expected_rare = std::log(1.0 + 3.5 / 1.5);
+    const double expected_common = std::log(1.0 + 1.5 / 3.5);
     CHECK(approx_equal(results[0].score, expected_rare));
     CHECK(approx_equal(results[1].score, expected_common));
     CHECK(results[0].score > results[1].score);
 
-    // Query with higher TF boost: add a doc with tf=2 for "consensus"
+    // Query with higher TF boost: add a doc with tf=2, doc_len=2 (N=5, avg_dl=2.0).
     idx.add_document("d_rare_twice", "consensus consensus");
     const auto boosted = idx.search("consensus", 5);
     CHECK(boosted.size() == 2);
     CHECK(boosted[0].doc_id == "d_rare_twice");
     CHECK(boosted[1].doc_id == "d_rare");
     CHECK(boosted[0].score > boosted[1].score);
+}
+
+void test_bm25_length_normalization_and_avg_doc_len() {
+    search::InvertedIndex idx;
+    CHECK(approx_equal(idx.avg_doc_len(), 0.0));
+
+    // Concise exact match (doc_len = 1) vs long noisy docs (doc_len = 20 and 40).
+    idx.add_document("concise", "consensus");
+    CHECK(idx.doc_length("concise") == 1);
+    CHECK(approx_equal(idx.avg_doc_len(), 1.0));
+
+    std::string medium_text = "consensus";
+    for (int i = 0; i < 19; ++i) {
+        medium_text += " noise" + std::to_string(i);
+    }
+    idx.add_document("medium", medium_text);
+    CHECK(idx.doc_length("medium") == 20);
+    CHECK(approx_equal(idx.avg_doc_len(), 10.5));
+
+    // Even with tf = 2, a 40-token doc has heavier length penalty than concise tf = 1, doc_len = 1.
+    std::string bloated_text = "consensus consensus";
+    for (int i = 0; i < 38; ++i) {
+        bloated_text += " filler" + std::to_string(i);
+    }
+    idx.add_document("bloated", bloated_text);
+    CHECK(idx.doc_length("bloated") == 40);
+    CHECK(approx_equal(idx.avg_doc_len(), (1.0 + 20.0 + 40.0) / 3.0));
+
+    const auto ranked = idx.search("consensus", 3);
+    CHECK(ranked.size() == 3);
+    CHECK(ranked[0].doc_id == "concise");
+    CHECK(ranked[0].score > ranked[1].score);
+    CHECK(ranked[1].score > ranked[2].score);
+
+    // Overwriting "medium" changes avg_doc_len accurately without drift.
+    idx.add_document("medium", "short");
+    CHECK(idx.doc_length("medium") == 1);
+    CHECK(approx_equal(idx.avg_doc_len(), (1.0 + 1.0 + 40.0) / 3.0));
+
+    // Removing all docs resets avg_doc_len back to 0.0 cleanly.
+    CHECK(idx.remove_document("concise"));
+    CHECK(idx.remove_document("medium"));
+    CHECK(idx.remove_document("bloated"));
+    CHECK(idx.document_count() == 0);
+    CHECK(approx_equal(idx.avg_doc_len(), 0.0));
 }
 
 void test_top_k_min_heap_and_tie_breaking() {
@@ -155,11 +200,17 @@ void test_document_removal_and_replacement() {
     CHECK(idx.vocabulary_size() == 3);  // alpha, epsilon, delta
     CHECK(idx.search("gamma", 5).empty());
 
-    // Smooth IDF after removal uses updated N=2 and df(alpha)=1 -> ln(3/2) + 1
+    // BM25 after removal: N=2, df(alpha)=1, doc_len(d1)=2, doc_len(d3)=1 -> avg_dl=1.5
     const auto res = idx.search("alpha", 5);
     CHECK(res.size() == 1);
     CHECK(res[0].doc_id == "d1");
-    CHECK(approx_equal(res[0].score, std::log(3.0 / 2.0) + 1.0));
+    const double expected_idf = search::InvertedIndex::bm25_idf(2, 1);
+    const double expected_tf_norm =
+        (1.0 * (search::InvertedIndex::kBm25K1 + 1.0)) /
+        (1.0 + search::InvertedIndex::kBm25K1 *
+                   (1.0 - search::InvertedIndex::kBm25B +
+                    search::InvertedIndex::kBm25B * (2.0 / 1.5)));
+    CHECK(approx_equal(res[0].score, expected_idf * expected_tf_norm));
 }
 
 void test_concurrent_shared_mutex_under_tsan() {
@@ -218,7 +269,8 @@ void test_concurrent_shared_mutex_under_tsan() {
 
 int main() {
     test_tokenizer_and_stop_words();
-    test_tfidf_rare_vs_common_ranking();
+    test_bm25_rare_vs_common_ranking();
+    test_bm25_length_normalization_and_avg_doc_len();
     test_top_k_min_heap_and_tie_breaking();
     test_document_removal_and_replacement();
     test_concurrent_shared_mutex_under_tsan();

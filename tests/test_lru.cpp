@@ -1,3 +1,4 @@
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -140,6 +141,38 @@ void test_put_monotonic_version_guard() {
     std::cout << "[PASS] test_put_monotonic_version_guard\n";
 }
 
+void test_term_epoch_opportunistic_pruning() {
+    search::LRUCache<std::string, int> cache(2, 1);
+    std::array<std::uint64_t, 4> epochs{{1, 1, 1, 1}};
+    auto is_fresh = [&](const search::LRUCache<std::string, int>::TermEpochs& sig) {
+        for (const auto& [b, expected] : sig) {
+            if (epochs[b] != expected) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    cache.put_versioned("q0", 10, 1, {{0, 1}}, is_fresh);
+    cache.put_versioned("q1", 20, 2, {{1, 1}}, is_fresh);
+    REQUIRE(cache.get_if_fresh("q0", is_fresh).value() == 10);  // LRU order: [q0, q1]
+
+    // Invalidate term 1 (q1 stays dead at LRU tail) while q0 remains live.
+    epochs[1] = 2;
+    // Inserting q2 opportunistically prunes dead stale tail q1 instead of counting a live eviction.
+    cache.put_versioned("q2", 30, 3, {{2, 1}}, is_fresh);
+
+    REQUIRE(cache.get_if_fresh("q0", is_fresh).value() == 10);
+    REQUIRE(cache.get_if_fresh("q2", is_fresh).value() == 30);
+    REQUIRE(!cache.get_if_fresh("q1", is_fresh).has_value());
+
+    const auto st = cache.stats();
+    REQUIRE(st.evictions == 0);
+    REQUIRE(st.stale_evictions == 1);
+    REQUIRE(st.size == 2);
+    std::cout << "[PASS] test_term_epoch_opportunistic_pruning\n";
+}
+
 void test_sharded_capacity_and_clear() {
     // Odd capacity across 16 shards exercises remainder distribution (100 = 4*7 + 12*6).
     search::LRUCache<std::string, int> cache(100, 16);
@@ -222,6 +255,7 @@ int main() {
     test_exact_lru_eviction();
     test_version_invalidation();
     test_put_monotonic_version_guard();
+    test_term_epoch_opportunistic_pruning();
     test_sharded_capacity_and_clear();
     test_concurrent_stress();
     std::cout << "ALL MILESTONE 2 LRU TESTS PASSED\n";

@@ -104,6 +104,42 @@ void test_search_engine_lazy_version_invalidation() {
     CHECK(uncached.cache_stats().capacity == 0 && uncached.cache_stats().size == 0);
 }
 
+void test_per_term_epoch_isolation() {
+    search::SearchEngine engine(64, 4);
+    engine.add_document("d1", "distributed consensus engine");
+    engine.add_document("d2", "sharded lru cache");
+
+    // Seed both independent queries into the cache.
+    CHECK(engine.search("consensus", 5).size() == 1);
+    CHECK(engine.search("cache", 5).size() == 1);
+    CHECK(engine.search("consensus", 5).size() == 1);
+    CHECK(engine.search("cache", 5).size() == 1);
+    auto st = engine.cache_stats();
+    CHECK(st.hits == 2 && st.misses == 2 && st.stale_evictions == 0);
+
+    // Mutate only "consensus" and "raft": "cache" must stay a warm hit!
+    engine.add_document("d3", "consensus raft");
+    CHECK(engine.search("cache", 5).size() == 1);
+    st = engine.cache_stats();
+    CHECK(st.hits == 3 && st.stale_evictions == 0);
+
+    // "consensus" now reflects d3 and registers a stale eviction.
+    CHECK(engine.search("consensus", 5).size() == 2);
+    st = engine.cache_stats();
+    CHECK(st.stale_evictions == 1 && st.misses == 3);
+
+    // Overwriting d3 to remove "consensus" must invalidate "consensus" again while keeping "cache" warm.
+    engine.add_document("d3", "raft storage");
+    CHECK(engine.search("cache", 5).size() == 1);
+    st = engine.cache_stats();
+    CHECK(st.hits == 4 && st.stale_evictions == 1);
+
+    const auto cons_after = engine.search("consensus", 5);
+    CHECK(cons_after.size() == 1 && cons_after[0].doc_id == "d1");
+    st = engine.cache_stats();
+    CHECK(st.stale_evictions == 2 && st.misses == 4);
+}
+
 void test_search_engine_concurrent_tsan() {
     search::SearchEngine engine(16, 4);  // Sharded cache under concurrent mutations & evictions
     for (int i = 0; i < 16; ++i) {
@@ -168,6 +204,7 @@ void test_search_engine_concurrent_tsan() {
 int main() {
     test_search_engine_canonical_cache_hits_and_k_isolation();
     test_search_engine_lazy_version_invalidation();
+    test_per_term_epoch_isolation();
     test_search_engine_concurrent_tsan();
     std::cout << "All Milestone 2 SearchEngine & sharded LRU integration tests passed!" << std::endl;
     return 0;

@@ -76,7 +76,6 @@ public:
         return join_canonical(terms);
     }
 
-private:
     static std::string join_canonical(const std::vector<std::string>& sorted_unique) {
         std::string out;
         for (std::size_t i = 0; i < sorted_unique.size(); ++i) {

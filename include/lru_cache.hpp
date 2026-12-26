@@ -23,6 +23,8 @@ namespace search {
 template <typename Key, typename Value, typename Hash = std::hash<Key>>
 class LRUCache {
 public:
+    using TermEpochs = std::vector<std::pair<std::size_t, std::uint64_t>>;
+
     struct Stats {
         std::uint64_t hits = 0;
         std::uint64_t misses = 0;
@@ -61,70 +63,38 @@ public:
     // Returns cached value if present and its version matches `current_version`.
     // On version mismatch, lazily purges the stale node in O(1) and returns nullopt.
     std::optional<Value> get(const Key& key, std::uint64_t current_version = 0) {
-        if (shards_.empty()) {
-            zero_cap_misses_.fetch_add(1, std::memory_order_relaxed);
-            return std::nullopt;
-        }
+        return get_impl(key, [current_version](const Entry& e) noexcept {
+            return e.version == current_version;
+        });
+    }
 
-        Shard& shard = *shards_[shard_index(key)];
-        std::lock_guard<std::mutex> lock(shard.mutex);
-
-        const auto map_it = shard.index.find(key);
-        if (map_it == shard.index.end()) {
-            ++shard.misses;
-            return std::nullopt;
-        }
-
-        if (map_it->second->version != current_version) {
-            shard.items.erase(map_it->second);
-            shard.index.erase(map_it);
-            ++shard.stale_evictions;
-            ++shard.misses;
-            return std::nullopt;
-        }
-
-        // Move hit node to MRU front in O(1) with zero allocation.
-        shard.items.splice(shard.items.begin(), shard.items, map_it->second);
-        ++shard.hits;
-        return map_it->second->value;
+    // Returns cached value if present and `is_fresh(entry.epochs)` returns true.
+    // On stale epoch mismatch, lazily purges the node in O(1) and increments stale_evictions.
+    template <typename FreshPred>
+    std::optional<Value> get_if_fresh(const Key& key, FreshPred&& is_fresh) {
+        return get_impl(key, [&](const Entry& e) {
+            return is_fresh(e.epochs);
+        });
     }
 
     // Inserts or updates `key` with `value` and `version`, promoting it to MRU front.
     // Rejects strictly older writes when an existing entry holds a newer version.
     // Evicts the shard's LRU tail in O(1) if the shard is at capacity.
     void put(const Key& key, Value value, std::uint64_t version = 0) {
-        if (shards_.empty()) {
-            return;
-        }
+        put_impl(key, std::move(value), version, TermEpochs{}, [](const TermEpochs&) noexcept {
+            return true;
+        });
+    }
 
-        Shard& shard = *shards_[shard_index(key)];
-        std::lock_guard<std::mutex> lock(shard.mutex);
-
-        const auto map_it = shard.index.find(key);
-        if (map_it != shard.index.end()) {
-            if (map_it->second->version > version) {
-                return;
-            }
-            map_it->second->value = std::move(value);
-            map_it->second->version = version;
-            shard.items.splice(shard.items.begin(), shard.items, map_it->second);
-            return;
-        }
-
-        if (shard.items.size() >= shard.capacity) {
-            const Key& victim_key = shard.items.back().key;
-            shard.index.erase(victim_key);
-            shard.items.pop_back();
-            ++shard.evictions;
-        }
-
-        shard.items.emplace_front(Entry{key, std::move(value), version});
-        try {
-            shard.index.emplace(shard.items.front().key, shard.items.begin());
-        } catch (...) {
-            shard.items.pop_front();
-            throw;
-        }
+    // Inserts or updates a term-epoch-tagged entry, opportunistically pruning stale LRU tail entries.
+    template <typename FreshPred>
+    void put_versioned(const Key& key,
+                       Value value,
+                       std::uint64_t version,
+                       TermEpochs epochs,
+                       FreshPred&& is_fresh) {
+        put_impl(key, std::move(value), version, std::move(epochs),
+                 std::forward<FreshPred>(is_fresh));
     }
 
     bool erase(const Key& key) {
@@ -198,7 +168,89 @@ private:
         Key key;
         Value value;
         std::uint64_t version = 0;
+        TermEpochs epochs;
     };
+
+    template <typename MatchFn>
+    std::optional<Value> get_impl(const Key& key, MatchFn&& is_fresh) {
+        if (shards_.empty()) {
+            zero_cap_misses_.fetch_add(1, std::memory_order_relaxed);
+            return std::nullopt;
+        }
+
+        Shard& shard = *shards_[shard_index(key)];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+
+        const auto map_it = shard.index.find(key);
+        if (map_it == shard.index.end()) {
+            ++shard.misses;
+            return std::nullopt;
+        }
+
+        if (!is_fresh(*map_it->second)) {
+            shard.items.erase(map_it->second);
+            shard.index.erase(map_it);
+            ++shard.stale_evictions;
+            ++shard.misses;
+            return std::nullopt;
+        }
+
+        shard.items.splice(shard.items.begin(), shard.items, map_it->second);
+        ++shard.hits;
+        return map_it->second->value;
+    }
+
+    template <typename FreshPred>
+    void put_impl(const Key& key,
+                  Value value,
+                  std::uint64_t version,
+                  TermEpochs epochs,
+                  FreshPred&& is_fresh) {
+        if (shards_.empty()) {
+            return;
+        }
+
+        Shard& shard = *shards_[shard_index(key)];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+
+        const auto map_it = shard.index.find(key);
+        if (map_it != shard.index.end()) {
+            if (map_it->second->version > version) {
+                return;
+            }
+            map_it->second->value = std::move(value);
+            map_it->second->version = version;
+            map_it->second->epochs = std::move(epochs);
+            shard.items.splice(shard.items.begin(), shard.items, map_it->second);
+            return;
+        }
+
+        constexpr std::size_t kPruneBudget = 4;
+        for (std::size_t checks = 0; checks < kPruneBudget && !shard.items.empty(); ++checks) {
+            const Entry& tail = shard.items.back();
+            if (tail.epochs.empty() || is_fresh(tail.epochs)) {
+                break;
+            }
+            shard.index.erase(tail.key);
+            shard.items.pop_back();
+            ++shard.stale_evictions;
+        }
+
+        if (shard.items.size() >= shard.capacity) {
+            const Key& victim_key = shard.items.back().key;
+            shard.index.erase(victim_key);
+            shard.items.pop_back();
+            ++shard.evictions;
+        }
+
+        shard.items.emplace_front(Entry{key, std::move(value), version, std::move(epochs)});
+        try {
+            shard.index.emplace(shard.items.front().key, shard.items.begin());
+        } catch (...) {
+            shard.items.pop_front();
+            throw;
+        }
+    }
 
     using ListType = std::list<Entry>;
     using ListIter = typename ListType::iterator;
