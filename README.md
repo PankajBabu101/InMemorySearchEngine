@@ -10,7 +10,7 @@ A thread-safe C++20 in-memory Okapi BM25 search engine built from scratch using 
                              TCP :8080   ▼
 +-------------------------------------------------------------------------+
 |  SearchServer (include/server.hpp, src/server.cpp)                      |
-|  poll() + wakeup-pipe reactor -> Bounded ThreadPool (include/thread_pool.hpp)
+|  PollLoop (POLLIN / POLLOUT + wake_pipe) <-> Bounded ThreadPool        |
 +----------------------------------------+--------------------------------+
                                          │
                                          ▼
@@ -29,9 +29,10 @@ A thread-safe C++20 in-memory Okapi BM25 search engine built from scratch using 
 |                                     │ miss / term epoch mismatch        |
 |                                     ▼                                   |
 |  +-------------------------------------------------------------------+  |
-|  |  InvertedIndex (include/inverted_index.hpp)                       |  |
+|  |  InvertedIndex (include/inverted_index.hpp) + Optional WAL        |  |
 |  |  - std::shared_mutex (parallel shared_lock search, unique_lock    |  |
 |  |    add_document / remove_document, version_ + 8192 term epochs)   |  |
+|  |  - Optional POSIX WAL (include/wal.hpp): CRC32 + fsync + compact  |  |
 |  |  - term -> postings ({doc_id, tf, doc_len}) + incremental avg_dl  |  |
 |  |  - Okapi BM25 (k1=1.2, b=0.75) + smooth positive BM25 IDF         |  |
 |  |  - Min-heap top-K extraction, deterministic doc_id tie-break      |  |
@@ -47,9 +48,9 @@ A thread-safe C++20 in-memory Okapi BM25 search engine built from scratch using 
 flowchart TB
     Client["Client TCP :8080 - PING, INDEX, GET, DELETE, SEARCH, STATS, QUIT"]
 
-    subgraph NetTier["Network and Worker Tier - include/server.hpp, thread_pool.hpp, protocol.hpp"]
-        Reactor["SearchServer Reactor - poll loop, wake_pipe, per-conn in_flight guard"]
-        Pool["ThreadPool - 8 workers, bounded queue max 1024"]
+    subgraph NetTier["Non-Blocking Reactor & Worker Tier - server.hpp, net.hpp, thread_pool.hpp, protocol.hpp"]
+        Reactor["SearchServer Reactor - PollLoop (POLLIN/POLLOUT), wake_pipe, write_buf"]
+        Pool["ThreadPool - 8 workers, bounded queue max 1024 (CPU only)"]
         Busy["ERR BUSY - queue-full backpressure"]
         Proto["protocol.hpp - parse_command and execute_command"]
     end
@@ -61,20 +62,22 @@ flowchart TB
         Stale["Local Stale Erasure & Tail Prune - epoch mismatch inside shard mutex"]
     end
 
-    subgraph IndexTier["Thread-Safe BM25 Index & Hashed Term Epochs - include/inverted_index.hpp"]
-        Index["InvertedIndex - shared_mutex, version_, 8192 term-epoch buckets, avg_doc_len"]
+    subgraph IndexTier["Thread-Safe BM25 Index, Term Epochs & Optional WAL - inverted_index.hpp, wal.hpp"]
+        Index["InvertedIndex - shared_mutex, version_, 8192 term epochs, avg_doc_len"]
+        WAL["Optional POSIX WAL - CRC32 append under unique_lock, snapshot compaction"]
         Postings["Postings Store - term to (doc_id, tf, doc_len) and documents"]
         Rank["Okapi BM25 (k1=1.2, b=0.75) + Min-Heap Top-K"]
     end
 
-    Client -->|"TCP request line"| Reactor
+    Client -->|"TCP request line (POLLIN)"| Reactor
     Reactor -->|"try_enqueue line"| Pool
-    Pool -.->|"queue full"| Busy
-    Busy -.->|"ERR BUSY reply"| Client
+    Pool -.->|"queue full -> reactor write_buf"| Busy
+    Busy -.->|"POLLOUT non-blocking send"| Client
     Pool --> Proto
 
     Proto -->|"INDEX, DELETE, GET, STATS, SEARCH"| Facade
-    Proto -.->|"send_all (incl. PING/PONG, QUIT/BYE) and wake_pipe"| Client
+    Proto -.->|"completed_ + wake_pipe -> reactor write_buf"| Reactor
+    Reactor -.->|"non-blocking send / POLLOUT drain (incl. PONG, BYE)"| Client
 
     Facade -->|"SEARCH: single-pass unique_terms()"| Tok
     Facade -->|"SEARCH: cache_.get_if_fresh(key, epochs_match)"| Cache
@@ -83,7 +86,8 @@ flowchart TB
     Facade -.->|"SEARCH miss: put_versioned if epochs still match"| Cache
 
     Facade -->|"SEARCH miss: search_with_epochs() (shared_lock)"| Index
-    Facade -->|"INDEX or DELETE (unique_lock): bump affected epochs + version_"| Index
+    Facade -->|"INDEX or DELETE (unique_lock): WAL log -> mutate -> epochs + version_"| Index
+    Index -.->|"if --wal-dir set: append CRC32 frame before map update"| WAL
     Facade -->|"GET (shared_lock text) or STATS (counts, version_)"| Index
     Index -->|"shared_lock postings scan + doc_len norm"| Postings
     Postings --> Rank
@@ -97,7 +101,7 @@ flowchart TB
     class Client client
     class Reactor,Pool,Proto net
     class Facade,Tok,Cache route
-    class Index,Postings,Rank store
+    class Index,WAL,Postings,Rank store
     class Busy,Stale warn
 ```
 
@@ -128,11 +132,11 @@ sequenceDiagram
             Note over W,C: Race guard skips cache put so stale results are never cached
         end
     else INDEX or DELETE write operation
-        W->>I: unique_lock update postings & avg_doc_len, bump affected term epochs + version_
+        W->>I: unique_lock optional WAL append -> update postings & avg_doc_len, bump term epochs + version_
     end
 
-    W->>R: send_all reply to client fd and signal wake_pipe
-    R->>R: reclaim_completed clears in_flight and dispatches next buffered line
+    W->>R: push serialized reply to completed_ + notify wake_pipe (never blocks worker on I/O)
+    R->>R: reclaim_completed enqueues reply to Conn write_buf + drains non-blockingly via POLLOUT
 ```
 
 ## Quick Start
@@ -155,9 +159,15 @@ How `Makefile` targets map to CMake/CTest:
 
 ### Run `search_server` Locally
 ```bash
+# Pure in-memory mode (default):
 ./build/release/search_server --host 127.0.0.1 --port 8080 \
   --threads 8 --queue-size 1024 --cache-capacity 1024 --cache-shards 16 \
   --max-line-bytes 1048576
+
+# Durable mode with append-only CRC32 WAL + periodic snapshot compaction:
+./build/release/search_server --host 127.0.0.1 --port 8080 \
+  --threads 8 --queue-size 1024 --cache-capacity 1024 --cache-shards 16 \
+  --wal-dir ./data/wal --wal-compact-bytes 4194304
 ```
 
 ### Example `nc 127.0.0.1 8080` Session
@@ -206,19 +216,22 @@ InMemorySearchEngine/
 │   ├── net.hpp                # POSIX non-blocking TCP sockets, pipes, send_all (MSG_NOSIGNAL) / recv
 │   ├── protocol.hpp           # Line protocol parser & command executor
 │   ├── search_engine.hpp      # SearchEngine facade pairing Tokenizer, LRUCache, InvertedIndex
-│   ├── server.hpp             # poll() + wake_pipe reactor dispatching to ThreadPool
+│   ├── server.hpp             # Non-blocking PollLoop (POLLIN/POLLOUT) + wake_pipe reactor
 │   ├── thread_pool.hpp        # Bounded queue + fixed worker pool (ERR BUSY backpressure)
-│   └── tokenizer.hpp          # Lowercasing, stop-word removal, single-pass canonical key helpers
+│   ├── tokenizer.hpp          # Lowercasing, stop-word removal, single-pass canonical key helpers
+│   └── wal.hpp                # Optional CRC32 WAL + atomic snapshot compaction & torn-tail replay
 ├── src/
 │   ├── benchmark.cpp          # In-process C++ Release benchmark (5k docs, 8k queries)
 │   ├── server.cpp             # search_server CLI entrypoint & signal-pipe shutdown
 │   └── tcp_benchmark.cpp      # Lightweight multi-threaded C++ TCP load client (no Python GIL)
 ├── tests/
-│   ├── test_unit.cpp          # Tokenizer & InvertedIndex unit tests
-│   ├── test_lru.cpp           # Sharded LRUCache & version invalidation unit tests
-│   ├── test_milestone_2.cpp   # Multi-threaded concurrent read/write & cache tests
+│   ├── test_unit.cpp          # Tokenizer, InvertedIndex & BM25 unit tests
+│   ├── test_lru.cpp           # Sharded LRUCache, monotonic guard & tail-pruning tests
+│   ├── test_milestone_2.cpp   # Multi-threaded concurrent read/write & per-term epoch tests
 │   ├── test_milestone_3.cpp   # TCP server reactor, backpressure & protocol integration tests
-│   └── stress_test.py         # 32-thread mixed SEARCH/INDEX/DELETE TCP stress test
+│   ├── test_milestone_4.cpp   # Slow tiny-SO_RCVBUF POLLOUT isolation & WAL compaction/tail replay tests
+│   ├── stress_test.py         # 32-thread mixed SEARCH/INDEX/DELETE TCP stress test
+│   └── wal_recovery_test.py   # Subprocess SIGKILL + truncated-tail WAL recovery test
 └── scripts/
     ├── benchmark.py           # End-to-end TCP wire benchmark (2k & 10k docs)
     ├── verify_milestone_3.sh  # Debug/TSan build + unit tests + server verification
@@ -227,13 +240,13 @@ InMemorySearchEngine/
 
 ---
 
-## Known Limitations & Trade-offs
+## Design Trade-offs & Portability Notes
 
-- **In-memory only (no persistence):** Documents and postings live exclusively in RAM (`InvertedIndex`); restarting `search_server` starts empty. Persistence would require adding an append-only WAL or periodic snapshot/restore.
-- **Hashed 8,192-bucket term epochs & BM25 `avg_doc_len` drift:** Per-term epochs bound metadata to a constant `64 KB` array (`FNV-1a & 8191`) so unrelated document writes do not invalidate cached queries. Two subtle trade-offs apply: rare hash-bucket collisions (`<0.02%`) can conservatively invalidate an unrelated term, and slight corpus-wide `N`/`avg_doc_len` drift from unrelated writes takes effect once a cached query's own term epochs next bump.
+- **Optional WAL durability (`--wal-dir`):** By default `search_server` runs pure in-memory with zero disk overhead; passing `--wal-dir` enables CRC32 append-only logging (`INDEX`/`DELETE` under `InvertedIndex`'s `unique_lock`) + atomic `wal.snapshot` compaction once `wal.log` reaches `--wal-compact-bytes`, with `--no-fsync` available for non-durable throughput tests.
+- **Non-blocking `POLLOUT` reactor isolation:** Workers compute responses strictly in CPU/memory and hand serialized replies back to the reactor via `completed_` + `wake_pipe_`, where `PollLoop` drains `write_buf` asynchronously on `POLLOUT`. Because `dispatch_next_line` pauses the next request on a connection while `write_buf` or `in_flight` is pending, a stalled reader holds at most one pending reply without pinning any worker thread or growing outbound memory unboundedly.
+- **Portable `PollLoop` boundary (`poll()`):** Readiness multiplexing is abstracted behind `net::PollLoop` (`include/net.hpp`). It uses POSIX `poll()` for cross-Unix portability (Linux/macOS/BSD) instead of `epoll`/`kqueue`; `O(N)` descriptor scanning is fast for hundreds of connections, and swapping in `epoll`/`kqueue` past ~1,000+ concurrent connections requires replacing only `net::PollLoop`.
+- **Hashed 8,192-bucket term epochs & BM25 `avg_doc_len` drift:** Per-term epochs bound metadata to a constant `64 KB` array (`FNV-1a & 8191`) so unrelated document writes do not invalidate cached queries. Rare hash-bucket collisions (`<0.02%`) can conservatively invalidate an unrelated term, and slight corpus-wide `N`/`avg_doc_len` drift from unrelated writes takes effect once a cached query's own term epochs next bump.
 - **Lazy invalidation & bounded tail pruning (`STATS` accounting):** `put_versioned()` opportunistically checks and prunes up to `4` stale entries from the shard's LRU tail before admitting new misses or evicting live items (`counted in stale=`). Dead entries sitting behind live items remain counted in `cache_size=` until either accessed on read (`stale++`) or rotated out through the tail.
-- **Blocking socket writes inside worker threads:** `SearchServer::dispatch_next_line()` invokes `net::send_all(fd, result.response)` synchronously inside the `ThreadPool` worker before returning the descriptor to `completed_` and signaling `wake_pipe_`. Slow or stalled TCP readers can occupy worker threads, though the bounded queue (`ERR BUSY`) caps queued work.
-- **`poll()` reactor & per-connection serialization:** `SearchServer::run()` scans client `pollfd` entries linearly (`O(N)` per wakeup rather than `epoll`/`kqueue`), and `conn.in_flight` limits each TCP socket to one active command at a time to preserve in-order responses instead of out-of-order pipelining.
 
 ---
 
@@ -241,21 +254,24 @@ InMemorySearchEngine/
 
 > **Environment & Hardware:** `Ubuntu 26.04.1 LTS` on WSL2 (`g++ 15.2.0`, `-std=c++20 -Wall -Wextra -Wpedantic`, `CMake 4.2.3`) · **CPU:** `AMD Ryzen 7 5800HS with Radeon Graphics` (**8 physical cores / 16 SMT threads**, 1 socket) · **RAM:** `3.5 GiB` assigned to WSL2 (`1.0 GiB` swap).
 
-### 1. Unit, Concurrency & ThreadSanitizer Tests (`ctest`)
-All 4 test suites (including BM25 length normalization & `avg_doc_len` maintenance, per-term epoch isolation, opportunistic LRU tail pruning, monotonic `put` guard, protocol/line-length bounds, and abrupt disconnect tests) passed with **0 compiler warnings** and **0 data races**:
-- **Debug (`build/debug`)**: `4/4` passed (`0.21s`) — `milestone_1_unit` (`0.06s`), `milestone_2_lru` (`0.02s`), `milestone_2_unit` (`0.04s`), `milestone_3_unit` (`0.05s`).
-- **ThreadSanitizer (`build/tsan`, `-fsanitize=thread -g`)**: `4/4` passed (`0.45s`) — `milestone_1_unit` (`0.11s`), `milestone_2_lru` (`0.05s`), `milestone_2_unit` (`0.12s`), `milestone_3_unit` (`0.12s`).
-- **Release (`build/release`, `-O3`)**: `4/4` passed (`0.11s`) — `milestone_1_unit` (`0.01s`), `milestone_2_lru` (`0.01s`), `milestone_2_unit` (`0.01s`), `milestone_3_unit` (`0.03s`).
+### 1. Unit, Concurrency & Fault-Injection Tests (`ctest`)
+All 5 test suites (BM25 length normalization & `avg_doc_len`, per-term epoch isolation, monotonic `put` guard & tail pruning, protocol bounds, slow tiny-`SO_RCVBUF` stalled-client isolation under `POLLOUT`, and WAL snapshot compaction/torn-tail replay) passed with **0 compiler warnings** and **0 data races**:
+- **Debug (`build/debug`)**: `5/5` passed (`0.42s`) — `milestone_1_unit` (`0.06s`), `milestone_2_lru` (`0.02s`), `milestone_2_unit` (`0.06s`), `milestone_3_unit` (`0.10s`), `milestone_4_unit` (`0.11s`).
+- **ThreadSanitizer (`build/tsan`, `-fsanitize=thread -g`)**: `5/5` passed (`0.74s`) — `milestone_1_unit` (`0.15s`), `milestone_2_lru` (`0.06s`), `milestone_2_unit` (`0.10s`), `milestone_3_unit` (`0.15s`), `milestone_4_unit` (`0.21s`).
+- **Release (`build/release`, `-O3`)**: `5/5` passed (`0.35s`) — `milestone_1_unit` (`0.02s`), `milestone_2_lru` (`0.01s`), `milestone_2_unit` (`0.02s`), `milestone_3_unit` (`0.09s`), `milestone_4_unit` (`0.12s`).
+- **Fault-injection direct output (`./build/release/test_milestone_4`)**: `4` stalled unread clients (`SO_RCVBUF=1024`, ~440 KB pending `POLLOUT` responses) vs `200` healthy client `SEARCH 5` requests on a 2-worker server: `healthy p99=0.228 ms`, `max=1.039 ms`.
 
-### 2. 32-Thread Mixed TCP Stress Test (`scripts/verify_milestone_4.sh`)
-Running `tests/stress_test.py` (`32` threads × `200` ops mixing `70% SEARCH`, `20% INDEX`, `10% DELETE` against `search_server --threads 8 --queue-size 1024 --cache-capacity 256 --cache-shards 16`):
-- **Debug `search_server` (`port 18080`)**:
+### 2. 32-Thread Mixed TCP Stress & `SIGKILL` WAL Recovery (`scripts/verify_milestone_4.sh`)
+Running `tests/stress_test.py` (`32` threads × `200` ops) and `tests/wal_recovery_test.py` (`SIGKILL` + truncated-tail replay with `--wal-dir` & `--wal-compact-bytes 1024`):
+- **Debug `search_server` (`port 18080` / `18090`)**:
   ```text
-  stress_test PASSED (./build/debug/search_server): threads=32 total_ops=6464 elapsed=0.713s throughput=9071.0 ops/s stats={'docs': 294, 'vocab': 204, 'version': 1692, 'cache_size': 5, 'cache_cap': 256, 'hits': 1590, 'misses': 2890, 'evictions': 0, 'stale': 1801}
+  stress_test PASSED (./build/debug/search_server): threads=32 total_ops=6464 elapsed=1.002s throughput=6449.9 ops/s stats={'docs': 294, 'vocab': 204, 'version': 1692, 'cache_size': 10, 'cache_cap': 256, 'hits': 1661, 'misses': 2819, 'evictions': 0, 'stale': 1758}
+  wal_recovery_test PASSED (./build/debug/search_server): docs=48 vocab=13
   ```
-- **TSan `search_server` (`port 18081`, `-fsanitize=thread -g`)**:
+- **TSan `search_server` (`port 18081` / `18091`, `-fsanitize=thread -g`)**:
   ```text
-  stress_test PASSED (./build/tsan/search_server): threads=32 total_ops=6464 elapsed=0.912s throughput=7088.3 ops/s stats={'docs': 294, 'vocab': 204, 'version': 1692, 'cache_size': 8, 'cache_cap': 256, 'hits': 1505, 'misses': 2975, 'evictions': 0, 'stale': 1573}
+  stress_test PASSED (./build/tsan/search_server): threads=32 total_ops=6464 elapsed=0.964s throughput=6704.9 ops/s stats={'docs': 294, 'vocab': 204, 'version': 1692, 'cache_size': 7, 'cache_cap': 256, 'hits': 1493, 'misses': 2987, 'evictions': 0, 'stale': 1588}
+  wal_recovery_test PASSED (./build/tsan/search_server): docs=48 vocab=13
   ```
   Clean `SIGTERM` exit (`0`) with **0 ThreadSanitizer warnings**.
 

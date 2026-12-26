@@ -25,7 +25,8 @@ void signal_handler(int /*signum*/) {
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog
               << " [--host <ip>] [--port <port>] [--threads <n>] [--queue-size <n>]"
-              << " [--cache-capacity <n>] [--cache-shards <n>] [--max-line-bytes <n>]\n";
+              << " [--cache-capacity <n>] [--cache-shards <n>] [--max-line-bytes <n>]"
+              << " [--wal-dir <dir>] [--wal-compact-bytes <n>] [--no-fsync]\n";
 }
 
 bool parse_size_arg(const char* arg, std::size_t& out, bool allow_zero = false) {
@@ -54,8 +55,7 @@ bool parse_port_arg(const char* arg, std::uint16_t& out) {
 
 int main(int argc, char** argv) {
     search::SearchServer::Config cfg;
-    std::size_t cache_capacity = 1024;
-    std::size_t cache_shards = 16;
+    search::SearchEngine::Config engine_cfg;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -91,13 +91,13 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--cache-capacity") {
             const char* val = need_value(arg);
-            if (!val || !parse_size_arg(val, cache_capacity, /*allow_zero=*/true)) {
+            if (!val || !parse_size_arg(val, engine_cfg.cache_capacity, /*allow_zero=*/true)) {
                 std::cerr << "Invalid --cache-capacity\n";
                 return 1;
             }
         } else if (arg == "--cache-shards") {
             const char* val = need_value(arg);
-            if (!val || !parse_size_arg(val, cache_shards)) {
+            if (!val || !parse_size_arg(val, engine_cfg.cache_shards)) {
                 std::cerr << "Invalid --cache-shards\n";
                 return 1;
             }
@@ -107,6 +107,21 @@ int main(int argc, char** argv) {
                 std::cerr << "Invalid --max-line-bytes\n";
                 return 1;
             }
+        } else if (arg == "--wal-dir") {
+            const char* val = need_value(arg);
+            if (!val || std::string_view(val).empty()) {
+                std::cerr << "Invalid --wal-dir\n";
+                return 1;
+            }
+            engine_cfg.wal_dir = val;
+        } else if (arg == "--wal-compact-bytes") {
+            const char* val = need_value(arg);
+            if (!val || !parse_size_arg(val, engine_cfg.wal_compact_bytes, /*allow_zero=*/true)) {
+                std::cerr << "Invalid --wal-compact-bytes\n";
+                return 1;
+            }
+        } else if (arg == "--no-fsync") {
+            engine_cfg.wal_fsync = false;
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
@@ -134,13 +149,24 @@ int main(int argc, char** argv) {
     ::sigaction(SIGTERM, &sa, nullptr);
 
     try {
-        search::SearchEngine engine(cache_capacity, cache_shards);
+        search::SearchEngine engine(engine_cfg);
+        if (!engine_cfg.wal_dir.empty()) {
+            const auto stats = engine.recover_from_wal();
+            std::cout << "wal recovered dir=" << engine_cfg.wal_dir
+                      << " snapshot_records=" << stats.snapshot_records
+                      << " log_records=" << stats.log_records
+                      << " truncated_tail_bytes=" << stats.truncated_tail_bytes
+                      << " docs=" << engine.document_count()
+                      << " vocab=" << engine.vocabulary_size() << std::endl;
+        }
         search::SearchServer server(engine, cfg);
         std::cout << "search_server listening on " << cfg.host << ":" << server.bound_port()
                   << " (threads=" << cfg.num_workers
                   << ", queue_size=" << cfg.max_queue_size
-                  << ", cache_cap=" << cache_capacity
-                  << ", cache_shards=" << cache_shards << ")" << std::endl;
+                  << ", cache_cap=" << engine_cfg.cache_capacity
+                  << ", cache_shards=" << engine_cfg.cache_shards
+                  << ", wal=" << (engine_cfg.wal_dir.empty() ? "off" : engine_cfg.wal_dir)
+                  << ")" << std::endl;
         server.run(sig_pipe[0]);
         std::cout << "search_server shutdown complete" << std::endl;
     } catch (const std::exception& ex) {

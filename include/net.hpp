@@ -13,6 +13,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <vector>
 
 namespace search::net {
 
@@ -21,6 +22,32 @@ inline constexpr int kSendFlags = MSG_NOSIGNAL;
 #else
 inline constexpr int kSendFlags = 0;
 #endif
+
+/**
+ * @brief Portable POSIX poll()-backed readiness multiplexer behind a clean boundary.
+ */
+class PollLoop {
+public:
+    void reserve(std::size_t n) { pfds_.reserve(n); }
+    void clear() noexcept { pfds_.clear(); }
+
+    std::size_t add(int fd, short events) {
+        const std::size_t idx = pfds_.size();
+        pfds_.push_back({fd, events, 0});
+        return idx;
+    }
+
+    int wait(int timeout_ms = -1) noexcept {
+        return ::poll(pfds_.data(), static_cast<nfds_t>(pfds_.size()), timeout_ms);
+    }
+
+    short revents(std::size_t idx) const noexcept {
+        return pfds_[idx].revents;
+    }
+
+private:
+    std::vector<struct pollfd> pfds_;
+};
 
 inline bool set_nonblocking(int fd) noexcept {
     const int flags = ::fcntl(fd, F_GETFL, 0);

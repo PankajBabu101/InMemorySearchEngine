@@ -57,3 +57,7 @@ add_test(NAME milestone_2_unit COMMAND test_milestone_2)
 add_executable(test_milestone_3 tests/test_milestone_3.cpp)
 target_link_libraries(test_milestone_3 PRIVATE search_compile_options)
 add_test(NAME milestone_3_unit COMMAND test_milestone_3)
+
+add_executable(test_milestone_4 tests/test_milestone_4.cpp)
+target_link_libraries(test_milestone_4 PRIVATE search_compile_options)
+add_test(NAME milestone_4_unit COMMAND test_milestone_4)

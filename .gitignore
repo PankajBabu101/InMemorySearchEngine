@@ -30,10 +30,14 @@ test_unit
 test_lru
 test_milestone_2
 test_milestone_3
+test_milestone_4
 
-# Runtime logs and temporary files
+# Runtime logs, WAL, and temporary files
 *.log
 *.tmp
+*.wal
+*.snapshot
+*.snapshot.tmp
 
 # Credentials and environment secrets
 .env

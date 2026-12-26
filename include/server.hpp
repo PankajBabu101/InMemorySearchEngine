@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -24,7 +25,8 @@
 namespace search {
 
 /**
- * @brief Non-blocking poll() reactor dispatching search/index requests to a bounded ThreadPool.
+ * @brief Non-blocking PollLoop reactor dispatching CPU work to a bounded ThreadPool
+ *        and draining per-connection outbound buffers asynchronously via POLLOUT.
  */
 class SearchServer {
 public:
@@ -90,32 +92,40 @@ public:
     }
 
     void run(int signal_stop_fd = -1) {
+        net::PollLoop poller;
         while (!stop_requested_.load(std::memory_order_acquire)) {
-            std::vector<struct pollfd> pfds;
-            pfds.reserve(3 + conns_.size());
+            poller.clear();
+            poller.reserve(3 + conns_.size());
 
-            const std::size_t wake_idx = pfds.size();
-            pfds.push_back({wake_pipe_[0], POLLIN, 0});
+            const std::size_t wake_idx = poller.add(wake_pipe_[0], POLLIN);
 
             std::size_t sig_idx = static_cast<std::size_t>(-1);
             if (signal_stop_fd >= 0) {
-                sig_idx = pfds.size();
-                pfds.push_back({signal_stop_fd, POLLIN, 0});
+                sig_idx = poller.add(signal_stop_fd, POLLIN);
             }
 
-            const std::size_t listen_idx = pfds.size();
-            pfds.push_back({listen_fd_, POLLIN, 0});
+            const std::size_t listen_idx = poller.add(listen_fd_, POLLIN);
 
-            std::vector<int> watched_fds;
-            watched_fds.reserve(conns_.size());
+            struct WatchedConn {
+                int fd;
+                std::size_t pfd_idx;
+            };
+            std::vector<WatchedConn> watched;
+            watched.reserve(conns_.size());
             for (const auto& [fd, conn] : conns_) {
-                if (!conn->in_flight) {
-                    pfds.push_back({fd, POLLIN, 0});
-                    watched_fds.push_back(fd);
+                short events = 0;
+                if (!conn->in_flight && !conn->close_after_flush && !conn->peer_eof) {
+                    events |= POLLIN;
+                }
+                if (conn->has_pending_write()) {
+                    events |= POLLOUT;
+                }
+                if (events != 0) {
+                    watched.push_back({fd, poller.add(fd, events)});
                 }
             }
 
-            const int rc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), -1);
+            const int rc = poller.wait(-1);
             if (rc < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -124,13 +134,13 @@ public:
             }
 
             if (sig_idx != static_cast<std::size_t>(-1) &&
-                (pfds[sig_idx].revents & POLLIN) != 0) {
+                (poller.revents(sig_idx) & POLLIN) != 0) {
                 net::drain_pipe(signal_stop_fd);
                 stop_requested_.store(true, std::memory_order_release);
                 break;
             }
 
-            if ((pfds[wake_idx].revents & POLLIN) != 0) {
+            if ((poller.revents(wake_idx) & POLLIN) != 0) {
                 net::drain_pipe(wake_pipe_[0]);
                 reclaim_completed();
             }
@@ -139,15 +149,14 @@ public:
                 break;
             }
 
-            if ((pfds[listen_idx].revents & POLLIN) != 0) {
+            if ((poller.revents(listen_idx) & POLLIN) != 0) {
                 accept_pending();
             }
 
-            const std::size_t client_start = listen_idx + 1;
-            for (std::size_t i = 0; i < watched_fds.size(); ++i) {
-                const short revents = pfds[client_start + i].revents;
+            for (const WatchedConn& wc : watched) {
+                const short revents = poller.revents(wc.pfd_idx);
                 if (revents != 0) {
-                    handle_client_event(watched_fds[i], revents);
+                    handle_client_event(wc.fd, revents);
                 }
             }
         }
@@ -160,13 +169,21 @@ private:
     struct Conn {
         int fd = -1;
         std::string read_buf;
+        std::string write_buf;
+        std::size_t write_offset = 0;
         bool in_flight = false;
         bool peer_eof = false;
+        bool close_after_flush = false;
+
+        bool has_pending_write() const noexcept {
+            return write_offset < write_buf.size();
+        }
     };
 
-    struct CompletedConn {
+    struct CompletedItem {
         int fd;
-        bool keep_open;
+        std::string response;
+        bool close_connection;
     };
 
     static void close_fd(int& fd) noexcept {
@@ -174,6 +191,10 @@ private:
             ::close(fd);
             fd = -1;
         }
+    }
+
+    static std::size_t line_payload_len(const std::string& buf, std::size_t nl) noexcept {
+        return (nl > 0 && buf[nl - 1] == '\r') ? (nl - 1) : nl;
     }
 
     void close_conn(int fd) {
@@ -195,6 +216,47 @@ private:
             close_fd(wake_pipe_[1]);
         }
         close_fd(wake_pipe_[0]);
+    }
+
+    bool flush_write(Conn& conn) noexcept {
+        while (conn.write_offset < conn.write_buf.size()) {
+            const std::size_t remaining = conn.write_buf.size() - conn.write_offset;
+            const ssize_t n = ::send(conn.fd,
+                                     conn.write_buf.data() + conn.write_offset,
+                                     remaining,
+                                     net::kSendFlags);
+            if (n > 0) {
+                conn.write_offset += static_cast<std::size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            }
+            return false;
+        }
+
+        if (conn.write_offset == conn.write_buf.size()) {
+            conn.write_buf.clear();
+            conn.write_offset = 0;
+        } else if (conn.write_offset >= 65536) {
+            conn.write_buf.erase(0, conn.write_offset);
+            conn.write_offset = 0;
+        }
+        return true;
+    }
+
+    void queue_reply_and_flush(Conn& conn, std::string_view msg, bool close_after) {
+        const int fd = conn.fd;
+        conn.write_buf.append(msg);
+        if (close_after) {
+            conn.close_after_flush = true;
+        }
+        if (!flush_write(conn) || (conn.close_after_flush && !conn.has_pending_write())) {
+            close_conn(fd);
+        }
     }
 
     void accept_pending() {
@@ -230,50 +292,71 @@ private:
             return;
         }
 
-        if ((revents & (POLLIN | POLLHUP)) != 0) {
-            char buf[8192];
-            while (true) {
-                const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-                if (n > 0) {
-                    conn.read_buf.append(buf, static_cast<std::size_t>(n));
-                    const std::size_t nl = conn.read_buf.find('\n');
-                    const std::size_t cur_line_len =
-                        (nl == std::string::npos) ? conn.read_buf.size() : line_payload_len(conn.read_buf, nl);
-                    const std::size_t max_buf_bytes =
-                        (cfg_.max_line_bytes <= (SIZE_MAX / 4)) ? (cfg_.max_line_bytes * 4) : SIZE_MAX;
-                    if (cur_line_len > cfg_.max_line_bytes || conn.read_buf.size() > max_buf_bytes) {
-                        net::send_all(fd, "ERR line too long\n", 200);
-                        close_conn(fd);
-                        return;
-                    }
-                    continue;
-                }
-                if (n == 0) {
-                    conn.peer_eof = true;
-                    break;
-                }
-                if (errno == EINTR) {
-                    continue;
-                }
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    break;
-                }
+        if ((revents & POLLOUT) != 0) {
+            if (!flush_write(conn)) {
+                close_conn(fd);
+                return;
+            }
+            if (conn.close_after_flush && !conn.has_pending_write()) {
                 close_conn(fd);
                 return;
             }
         }
 
-        if (!dispatch_next_line(conn)) {
-            close_conn(fd);
+        if ((revents & (POLLIN | POLLHUP)) != 0) {
+            if (!conn.in_flight && !conn.close_after_flush && !conn.peer_eof) {
+                char buf[8192];
+                while (true) {
+                    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                    if (n > 0) {
+                        conn.read_buf.append(buf, static_cast<std::size_t>(n));
+                        const std::size_t nl = conn.read_buf.find('\n');
+                        const std::size_t cur_line_len =
+                            (nl == std::string::npos) ? conn.read_buf.size()
+                                                      : line_payload_len(conn.read_buf, nl);
+                        const std::size_t max_buf_bytes =
+                            (cfg_.max_line_bytes <= (SIZE_MAX / 4)) ? (cfg_.max_line_bytes * 4)
+                                                                    : SIZE_MAX;
+                        if (cur_line_len > cfg_.max_line_bytes ||
+                            conn.read_buf.size() > max_buf_bytes) {
+                            queue_reply_and_flush(conn, "ERR line too long\n", /*close_after=*/true);
+                            return;
+                        }
+                        continue;
+                    }
+                    if (n == 0) {
+                        conn.peer_eof = true;
+                        break;
+                    }
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    }
+                    close_conn(fd);
+                    return;
+                }
+            } else if ((revents & POLLHUP) != 0 && conn.has_pending_write()) {
+                if (!flush_write(conn)) {
+                    close_conn(fd);
+                    return;
+                }
+            }
+        }
+
+        if (!conn.in_flight && !conn.has_pending_write() && !conn.close_after_flush) {
+            if (!dispatch_next_line(conn)) {
+                if (conn.close_after_flush && conn.has_pending_write()) {
+                    return;
+                }
+                close_conn(fd);
+            }
         }
     }
 
-    static std::size_t line_payload_len(const std::string& buf, std::size_t nl) noexcept {
-        return (nl > 0 && buf[nl - 1] == '\r') ? (nl - 1) : nl;
-    }
-
     bool dispatch_next_line(Conn& conn) {
-        if (conn.in_flight) {
+        if (conn.in_flight || conn.has_pending_write() || conn.close_after_flush) {
             return true;
         }
 
@@ -283,8 +366,9 @@ private:
         }
 
         if (line_payload_len(conn.read_buf, nl) > cfg_.max_line_bytes) {
-            net::send_all(conn.fd, "ERR line too long\n", 200);
-            return false;
+            conn.write_buf += "ERR line too long\n";
+            conn.close_after_flush = true;
+            return flush_write(conn) && conn.has_pending_write();
         }
 
         std::string line = conn.read_buf.substr(0, nl);
@@ -293,40 +377,52 @@ private:
 
         const int fd = conn.fd;
         const bool accepted = pool_.try_enqueue([this, fd, line = std::move(line)]() {
-            const protocol::ExecResult result = handler_(line);
-            const bool write_ok = net::send_all(fd, result.response);
+            protocol::ExecResult result = handler_(line);
             {
                 std::lock_guard<std::mutex> lock(completed_mutex_);
-                completed_.push_back({fd, write_ok && !result.close_connection});
+                completed_.push_back({fd, std::move(result.response), result.close_connection});
             }
             net::notify_pipe(wake_pipe_[1]);
         });
 
         if (!accepted) {
             conn.in_flight = false;
-            return net::send_all(fd, "ERR BUSY\n", 200);
+            conn.write_buf += "ERR BUSY\n";
+            return flush_write(conn);
         }
         return true;
     }
 
     void reclaim_completed() {
-        std::vector<CompletedConn> done;
+        std::vector<CompletedItem> done;
         {
             std::lock_guard<std::mutex> lock(completed_mutex_);
             done.swap(completed_);
         }
 
-        for (const CompletedConn& item : done) {
+        for (CompletedItem& item : done) {
             const auto it = conns_.find(item.fd);
             if (it == conns_.end()) {
                 continue;
             }
-            if (!item.keep_open) {
+            Conn& conn = *it->second;
+            conn.in_flight = false;
+            conn.write_buf.append(item.response);
+            if (item.close_connection) {
+                conn.close_after_flush = true;
+            }
+            if (!flush_write(conn)) {
                 close_conn(item.fd);
                 continue;
             }
-            it->second->in_flight = false;
-            if (!dispatch_next_line(*it->second)) {
+            if (conn.close_after_flush && !conn.has_pending_write()) {
+                close_conn(item.fd);
+                continue;
+            }
+            if (!conn.has_pending_write() && !dispatch_next_line(conn)) {
+                if (conn.close_after_flush && conn.has_pending_write()) {
+                    continue;
+                }
                 close_conn(item.fd);
             }
         }
@@ -345,7 +441,7 @@ private:
     std::unordered_map<int, std::unique_ptr<Conn>> conns_;
 
     std::mutex completed_mutex_;
-    std::vector<CompletedConn> completed_;
+    std::vector<CompletedItem> completed_;
 };
 
 }  // namespace search

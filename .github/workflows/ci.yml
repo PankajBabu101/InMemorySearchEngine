@@ -30,23 +30,27 @@ jobs:
         if: matrix.config == 'tsan'
         run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
 
-      - name: Build and run Debug unit + 32-thread stress tests
+      - name: Build and run Debug unit, stress, and WAL recovery tests
         if: matrix.config == 'debug'
         run: |
           make test-debug
           python3 tests/stress_test.py --bin ./build/debug/search_server --port 18080
+          python3 tests/wal_recovery_test.py --bin ./build/debug/search_server --port 18090
 
-      - name: Build and run ThreadSanitizer unit + 32-thread stress tests
+      - name: Build and run ThreadSanitizer unit, stress, and WAL recovery tests
         if: matrix.config == 'tsan'
         run: |
           make test-tsan
           TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1" \
             python3 tests/stress_test.py --bin ./build/tsan/search_server --port 18081
+          TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1" \
+            python3 tests/wal_recovery_test.py --bin ./build/tsan/search_server --port 18091
 
-      - name: Build and run Release tests, stress test, and benchmark
+      - name: Build and run Release tests, stress test, WAL recovery, and benchmark
         if: matrix.config == 'release'
         run: |
           make release
           ctest --test-dir build/release --output-on-failure
           python3 tests/stress_test.py --bin ./build/release/search_server --port 18082
+          python3 tests/wal_recovery_test.py --bin ./build/release/search_server --port 18092
           ./build/release/benchmark

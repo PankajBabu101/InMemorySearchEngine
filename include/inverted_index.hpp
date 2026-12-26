@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "tokenizer.hpp"
+#include "wal.hpp"
 
 namespace search {
 
@@ -54,7 +55,7 @@ public:
         TermEpochs term_epochs;
     };
 
-    InvertedIndex() = default;
+    explicit InvertedIndex(WAL* wal = nullptr) : wal_(wal) {}
     ~InvertedIndex() = default;
 
     InvertedIndex(const InvertedIndex&) = delete;
@@ -102,16 +103,17 @@ public:
         }
 
         std::unique_lock<std::shared_mutex> lock(mutex_);
-        remove_document_locked(doc_id, &affected_buckets);
-
-        for (const auto& [term, tf] : term_freqs) {
-            index_[term].push_back(Posting{doc_id, tf, new_len});
+        if (wal_ != nullptr) {
+            wal_->append_index(doc_id, text);
         }
-        total_doc_len_ += new_len;
-        documents_.emplace(doc_id, Document{doc_id, std::move(text), new_len, std::move(term_freqs)});
+        apply_index_locked(doc_id, std::move(text), std::move(term_freqs), new_len, &affected_buckets);
 
         bump_buckets(affected_buckets);
         version_.fetch_add(1, std::memory_order_release);
+
+        if (wal_ != nullptr && wal_->should_compact()) {
+            compact_wal_locked();
+        }
     }
 
     /**
@@ -121,12 +123,57 @@ public:
     bool remove_document(const std::string& doc_id) {
         std::vector<std::size_t> affected_buckets;
         std::unique_lock<std::shared_mutex> lock(mutex_);
+        if (documents_.find(doc_id) == documents_.end()) {
+            return false;
+        }
+        if (wal_ != nullptr) {
+            wal_->append_del(doc_id);
+        }
         const bool removed = remove_document_locked(doc_id, &affected_buckets);
         if (removed) {
             bump_buckets(affected_buckets);
             version_.fetch_add(1, std::memory_order_release);
+            if (wal_ != nullptr && wal_->should_compact()) {
+                compact_wal_locked();
+            }
         }
         return removed;
+    }
+
+    /**
+     * @brief Rebuild in-memory index state from WAL snapshot + append log.
+     */
+    WAL::ReplayStats recover_from_wal() {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        if (wal_ == nullptr) {
+            return {};
+        }
+        documents_.clear();
+        index_.clear();
+        total_doc_len_ = 0;
+
+        const WAL::ReplayStats stats = wal_->replay([this](WAL::Op op, std::string doc_id, std::string text) {
+            if (op == WAL::Op::Index) {
+                const std::vector<std::string> tokens = Tokenizer::tokenize(text);
+                const std::size_t new_len = tokens.size();
+                std::unordered_map<std::string, std::size_t> term_freqs;
+                term_freqs.reserve(tokens.size());
+                for (const std::string& term : tokens) {
+                    ++term_freqs[term];
+                }
+                apply_index_locked(doc_id, std::move(text), std::move(term_freqs), new_len, nullptr);
+                version_.fetch_add(1, std::memory_order_release);
+            } else if (op == WAL::Op::Del) {
+                if (remove_document_locked(doc_id, nullptr)) {
+                    version_.fetch_add(1, std::memory_order_release);
+                }
+            }
+        });
+
+        for (auto& epoch : term_epochs_) {
+            epoch.fetch_add(1, std::memory_order_release);
+        }
+        return stats;
     }
 
     /**
@@ -137,6 +184,9 @@ public:
         documents_.clear();
         index_.clear();
         total_doc_len_ = 0;
+        if (wal_ != nullptr) {
+            wal_->compact({});
+        }
         for (auto& epoch : term_epochs_) {
             epoch.fetch_add(1, std::memory_order_release);
         }
@@ -320,6 +370,28 @@ private:
         std::unordered_map<std::string, std::size_t> term_freqs;
     };
 
+    void apply_index_locked(const std::string& doc_id,
+                            std::string text,
+                            std::unordered_map<std::string, std::size_t> term_freqs,
+                            std::size_t new_len,
+                            std::vector<std::size_t>* affected_buckets) {
+        remove_document_locked(doc_id, affected_buckets);
+        for (const auto& [term, tf] : term_freqs) {
+            index_[term].push_back(Posting{doc_id, tf, new_len});
+        }
+        total_doc_len_ += new_len;
+        documents_.emplace(doc_id, Document{doc_id, std::move(text), new_len, std::move(term_freqs)});
+    }
+
+    void compact_wal_locked() {
+        std::vector<std::pair<std::string, std::string>> snapshot_docs;
+        snapshot_docs.reserve(documents_.size());
+        for (const auto& [id, doc] : documents_) {
+            snapshot_docs.emplace_back(id, doc.text);
+        }
+        wal_->compact(snapshot_docs);
+    }
+
     void bump_buckets(std::vector<std::size_t>& buckets) noexcept {
         std::sort(buckets.begin(), buckets.end());
         buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
@@ -361,6 +433,7 @@ private:
         return true;
     }
 
+    WAL* wal_ = nullptr;
     mutable std::shared_mutex mutex_;
     std::atomic<std::uint64_t> version_{0};
     std::array<std::atomic<std::uint64_t>, kTermEpochBuckets> term_epochs_{};

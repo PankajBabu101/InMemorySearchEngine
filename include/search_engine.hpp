@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -11,6 +12,7 @@
 #include "inverted_index.hpp"
 #include "lru_cache.hpp"
 #include "tokenizer.hpp"
+#include "wal.hpp"
 
 namespace search {
 
@@ -28,8 +30,24 @@ public:
     using CacheStats = LRUCache<std::string, Results>::Stats;
     using TermEpochs = LRUCache<std::string, Results>::TermEpochs;
 
+    struct Config {
+        std::size_t cache_capacity = 1024;
+        std::size_t cache_shards = 16;
+        std::string wal_dir;
+        std::size_t wal_compact_bytes = 4 * 1024 * 1024;
+        bool wal_fsync = true;
+    };
+
     explicit SearchEngine(std::size_t cache_capacity = 1024, std::size_t cache_shards = 16)
-        : cache_(cache_capacity, cache_shards) {}
+        : index_(nullptr), cache_(cache_capacity, cache_shards) {}
+
+    explicit SearchEngine(Config cfg)
+        : wal_(cfg.wal_dir.empty()
+                   ? nullptr
+                   : std::make_unique<WAL>(
+                         WAL::Config{cfg.wal_dir, cfg.wal_compact_bytes, cfg.wal_fsync})),
+          index_(wal_.get()),
+          cache_(cfg.cache_capacity, cfg.cache_shards) {}
 
     SearchEngine(const SearchEngine&) = delete;
     SearchEngine& operator=(const SearchEngine&) = delete;
@@ -110,7 +128,21 @@ public:
         return index_.version();
     }
 
+    WAL::ReplayStats recover_from_wal() {
+        cache_.clear();
+        return index_.recover_from_wal();
+    }
+
+    std::size_t wal_compactions() const noexcept {
+        return wal_ ? wal_->compactions() : 0;
+    }
+
+    std::size_t wal_log_bytes() const noexcept {
+        return wal_ ? wal_->log_bytes() : 0;
+    }
+
 private:
+    std::unique_ptr<WAL> wal_;
     InvertedIndex index_;
     LRUCache<std::string, Results> cache_;
 };
