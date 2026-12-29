@@ -4,26 +4,26 @@ A thread-safe C++20 in-memory Okapi BM25 search engine built from scratch using 
 
 ## Architecture
 
-```
+```text
                          Clients / Stress Test / Benchmarks
                                          │
                              TCP :8080   ▼
 +-------------------------------------------------------------------------+
 |  SearchServer (include/server.hpp, src/server.cpp)                      |
-|  PollLoop (POLLIN / POLLOUT + wake_pipe) <-> Bounded ThreadPool        |
+|  PollLoop (POLLIN / POLLOUT + wake_pipe) <-> Bounded ThreadPool         |
 +----------------------------------------+--------------------------------+
                                          │
                                          ▼
 +-------------------------------------------------------------------------+
 |  SearchEngine (include/search_engine.hpp)                               |
 |                                                                         |
-|  1. Normalize once: Tokenizer::unique_terms() -> canonical key "<key>#<k>"
+|  1. Normalize once: Tokenizer::unique_terms() -> key "<key>#<k>"        |
 |  2. Cache check: per-term epoch signature validated under shard mutex   |
 |                                                                         |
 |  +-------------------------------------------------------------------+  |
 |  |  LRUCache (include/lru_cache.hpp)                                 |  |
-|  |  - 16 shards (SplitMix64 hash -> per-shard mutex & stats counters) |  |
-|  |  - std::list + std::unordered_map O(1) get_if_fresh / put_versioned|  |
+|  |  - 16 shards (SplitMix64 hash -> per-shard mutex & counters)      |  |
+|  |  - std::list + std::unordered_map O(1) get_if_fresh/put_versioned |  |
 |  |  - Monotonic version guard + opportunistic tail stale pruning     |  |
 |  +----------------------------------+--------------------------------+  |
 |                                     │ miss / term epoch mismatch        |
@@ -149,12 +149,12 @@ make release                       # Release (-O3 -DNDEBUG) binaries
 ctest --test-dir build/release --output-on-failure
 
 bash scripts/verify_milestone_4.sh # Full Debug, TSan, Release + 32-thread stress + C++ benchmark
-./build/release/benchmark        # In-process C++ Release benchmark (5k docs, 8k queries)
-python3 scripts/benchmark.py     # TCP wire benchmark (LRU Cache OFF vs ON)
+./build/release/benchmark          # In-process C++ Release benchmark (5k docs, 8k queries)
+python3 scripts/benchmark.py       # TCP wire benchmark (LRU Cache OFF vs ON)
 ```
 
 How `Makefile` targets map to CMake/CTest:
-- `make test-debug` configures `build/debug` (`-DCMAKE_BUILD_TYPE=Debug`), compiles `search_server`, `benchmark`, and all 4 test binaries (`test_unit`, `test_lru`, `test_milestone_2`, `test_milestone_3`), then runs `ctest --test-dir build/debug --output-on-failure` (executing CTest suites `milestone_1_unit`, `milestone_2_lru`, `milestone_2_unit`, and `milestone_3_unit`).
+- `make test-debug` configures `build/debug` (`-DCMAKE_BUILD_TYPE=Debug`), compiles `search_server`, `benchmark`, and all 5 test binaries (`test_unit`, `test_lru`, `test_milestone_2`, `test_milestone_3`, `test_milestone_4`), then runs `ctest --test-dir build/debug --output-on-failure` (executing CTest suites `milestone_1_unit`, `milestone_2_lru`, `milestone_2_unit`, `milestone_3_unit`, and `milestone_4_unit`).
 - `make test-tsan` configures `build/tsan` with `-DENABLE_TSAN=ON` (`-fsanitize=thread -g -O1`), builds all targets, and runs `ctest` with `TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1"`.
 
 ### Run `search_server` Locally
@@ -246,7 +246,7 @@ InMemorySearchEngine/
 - **Non-blocking `POLLOUT` reactor isolation:** Workers compute responses strictly in CPU/memory and hand serialized replies back to the reactor via `completed_` + `wake_pipe_`, where `PollLoop` drains `write_buf` asynchronously on `POLLOUT`. Because `dispatch_next_line` pauses the next request on a connection while `write_buf` or `in_flight` is pending, a stalled reader holds at most one pending reply without pinning any worker thread or growing outbound memory unboundedly.
 - **Portable `PollLoop` boundary (`poll()`):** Readiness multiplexing is abstracted behind `net::PollLoop` (`include/net.hpp`). It uses POSIX `poll()` for cross-Unix portability (Linux/macOS/BSD) instead of `epoll`/`kqueue`; `O(N)` descriptor scanning is fast for hundreds of connections, and swapping in `epoll`/`kqueue` past ~1,000+ concurrent connections requires replacing only `net::PollLoop`.
 - **Hashed 8,192-bucket term epochs & BM25 `avg_doc_len` drift:** Per-term epochs bound metadata to a constant `64 KB` array (`FNV-1a & 8191`) so unrelated document writes do not invalidate cached queries. Rare hash-bucket collisions (`<0.02%`) can conservatively invalidate an unrelated term, and slight corpus-wide `N`/`avg_doc_len` drift from unrelated writes takes effect once a cached query's own term epochs next bump.
-- **Lazy invalidation & bounded tail pruning (`STATS` accounting):** `put_versioned()` opportunistically checks and prunes up to `4` stale entries from the shard's LRU tail before admitting new misses or evicting live items (`counted in stale=`). Dead entries sitting behind live items remain counted in `cache_size=` until either accessed on read (`stale++`) or rotated out through the tail.
+- **Lazy invalidation & bounded tail pruning (`STATS` accounting):** `put_versioned()` opportunistically checks and prunes up to `4` stale entries from the shard's LRU tail before admitting new misses or evicting live items (counted in `stale=`). Dead entries sitting behind live items remain counted in `cache_size=` until either accessed on read (`stale++`) or rotated out through the tail.
 
 ---
 
@@ -322,7 +322,7 @@ Corpus: `5,000` docs (`25`–`40` tokens/doc, `600`-term vocab, `300` topic buck
 | 16T Mixed (`12R/4W`, Cache ON) | 4000 | 0.433s | 9241.5 | 1.670 | 1.530 | 3.290 | 4.333 | 60.0% |
 
 - `Speedup (Cache ON vs OFF)`: **2.02x** (1T), **1.10x** (16T) | Mixed `stale_evictions=938`.
-- **Loopback / harness floor note:** On 2,000 docs, `1T` cached (`8,302.2 ops/s`, `p50=0.116 ms`) and `16T` cached (`9,627.8 ops/s`) flatten against the WSL2 loopback and Python synchronous `SearchClient.search()` round-trip/GIL floor. At `10,000` docs below, larger index scans expose the real server concurrency speedup (**6.29×** on `1T`, **1.30×** on `16T`).
+- **Loopback / harness floor note:** On 2,000 docs, `1T` cached (`8,302.2 ops/s`, `p50=0.116 ms`) and `16T` cached (`9,627.8 ops/s`) flatten against the WSL2 loopback and Python synchronous `SearchClient.search()` round-trip/GIL floor. At `10,000` docs below, larger index scans expose a bigger cache speedup (**6.29×** on `1T`, **1.30×** on `16T`).
 
 #### 10,000-Document Corpus (`python3 scripts/benchmark.py --bin ./build/release/search_server --docs 10000 --seq-ops 1000 --conc-ops 200`)
 | Workload | Ops | Elapsed | Throughput (ops/s) | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Cache Hit Rate |
